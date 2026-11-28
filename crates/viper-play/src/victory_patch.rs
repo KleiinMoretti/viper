@@ -1,0 +1,456 @@
+//! Automatic patching of external `victory.exe` runtimes so VIctory's `RETAIL_BUILD` whole-file
+//! BLAKE3 hash check accepts VIper's patched game executable (enabling 1440p, DLSS, and build
+//! identification on any upstream `victory.exe` without modifying the user's original binary).
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Whole-file BLAKE3 hex hash of the unmodified retail game executable checked by VIctory.
+pub const RETAIL_BUILD: &str =
+    "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+const CACHE_PREFIX: &str = ".victory.viper-";
+const CACHE_SUFFIX: &str = ".exe";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Result of preparing an external `victory.exe` runtime for a given game executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Original runtime can be launched as-is (either the game exe already matches `RETAIL_BUILD`
+    /// or the runtime binary does not contain `RETAIL_BUILD`).
+    Unchanged(PathBuf),
+    /// Reused an up-to-date cached patched copy of the runtime.
+    Cached(PathBuf),
+    /// Wrote a fresh patched copy of the runtime, replacing `replacements` occurrences of
+    /// `RETAIL_BUILD`.
+    Patched { path: PathBuf, replacements: usize },
+}
+
+/// Computes the 64-character lowercase ASCII hex BLAKE3 digest of `path` by streaming it.
+pub fn blake3_hex_file(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Returns `true` if `bytes` contains the 64-byte ASCII `RETAIL_BUILD` hash at least once.
+pub fn contains_retail_hash(bytes: &[u8]) -> bool {
+    find_next(bytes, 0, RETAIL_BUILD.as_bytes()).is_some()
+}
+
+/// Replaces every non-overlapping occurrence of [`RETAIL_BUILD`] in `bytes` with `new_hash_hex`,
+/// returning the number of replacements made.
+pub fn patch_bytes(bytes: &mut [u8], new_hash_hex: &str) -> Result<usize, String> {
+    let needle = RETAIL_BUILD.as_bytes();
+    let replacement = new_hash_hex.as_bytes();
+    if replacement.len() != needle.len()
+        || !replacement
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "invalid replacement BLAKE3 hex hash (expected {} lowercase hex chars)",
+            needle.len()
+        ));
+    }
+    if replacement == needle {
+        return Ok(0);
+    }
+    let mut count = 0;
+    let mut pos = 0;
+    while let Some(found) = find_next(bytes, pos, needle) {
+        bytes[found..found + needle.len()].copy_from_slice(replacement);
+        count += 1;
+        pos = found + needle.len();
+    }
+    Ok(count)
+}
+
+fn find_next(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
+    let first = *needle.first()?;
+    let mut pos = start;
+    while pos + needle.len() <= haystack.len() {
+        let rel = haystack[pos..].iter().position(|&b| b == first)?;
+        let idx = pos + rel;
+        if idx + needle.len() > haystack.len() {
+            return None;
+        }
+        if &haystack[idx..idx + needle.len()] == needle {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+/// Default writable fallback directory when the directory beside `victory.exe` is not writable:
+/// `%LOCALAPPDATA%\VIper\runtimes` (or `<program_dir>\runtimes` if `LOCALAPPDATA` is unset).
+fn fallback_cache_dir(program_dir: &Path) -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| PathBuf::from(base).join("VIper").join("runtimes"))
+        .unwrap_or_else(|| program_dir.join("runtimes"))
+}
+
+fn cache_filename(rt_hash_hex: &str, game_hash_hex: &str) -> String {
+    format!(
+        "{CACHE_PREFIX}{}-{}{CACHE_SUFFIX}",
+        &rt_hash_hex[..16],
+        &game_hash_hex[..16]
+    )
+}
+
+fn is_valid_cached_file(path: &Path, expected_len: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == expected_len)
+}
+
+/// Resolves wrapper executables to their underlying VIctory-compatible engine binary when a user
+/// picks a launcher exe from a packaged runtime folder (for example `Kelvaroq.exe` or
+/// `kelvaroq-cli.exe` -> `native/kelvaroq-engine.exe`).
+pub fn resolve_runtime_exe(rt: &Path) -> PathBuf {
+    if let Some(dir) = rt.parent() {
+        let engine = dir.join("native").join("kelvaroq-engine.exe");
+        if engine.is_file() && engine != rt {
+            return engine;
+        }
+    }
+    rt.to_path_buf()
+}
+
+/// Prepares `rt` (`victory.exe`) to run `game_exe`:
+///
+/// - If `game_exe`'s BLAKE3 hash already equals [`RETAIL_BUILD`] (unpatched), returns `rt` as-is.
+/// - If `rt` does not contain [`RETAIL_BUILD`], returns `rt` as-is.
+/// - Otherwise returns a cached patched copy keyed by `(rt BLAKE3, game_exe BLAKE3)`.
+///
+/// The cached copy is placed beside `rt` first so Windows' `D3D12SDKPath` (`.\D3D12\D3D12Core.dll`)
+/// and any side-by-side DLLs next to `victory.exe` continue to resolve automatically. If `rt`'s
+/// directory is not writable, it falls back to `%LOCALAPPDATA%\VIper\runtimes` (or
+/// `<program_dir>\runtimes`).
+pub fn prepare(rt: &Path, game_exe: &Path, program_dir: &Path) -> Result<Outcome, String> {
+    let fallback = fallback_cache_dir(program_dir);
+    prepare_with_fallback(rt, game_exe, &fallback)
+}
+
+fn prepare_with_fallback(
+    rt: &Path,
+    game_exe: &Path,
+    fallback_dir: &Path,
+) -> Result<Outcome, String> {
+    let game_hash = blake3_hex_file(game_exe)?;
+    if game_hash == RETAIL_BUILD {
+        return Ok(Outcome::Unchanged(rt.to_path_buf()));
+    }
+
+    let mut rt_bytes =
+        std::fs::read(rt).map_err(|e| format!("cannot read {}: {e}", rt.display()))?;
+    if !contains_retail_hash(&rt_bytes) {
+        return Ok(Outcome::Unchanged(rt.to_path_buf()));
+    }
+
+    let rt_hash = blake3::hash(&rt_bytes).to_hex();
+    let filename = cache_filename(rt_hash.as_str(), &game_hash);
+    let expected_len = rt_bytes.len() as u64;
+
+    let primary_dir = rt.parent().map(|p| {
+        if p.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            p
+        }
+    });
+
+    if let Some(dir) = primary_dir {
+        let candidate = dir.join(&filename);
+        if is_valid_cached_file(&candidate, expected_len) {
+            return Ok(Outcome::Cached(candidate));
+        }
+    }
+    let fallback_candidate = fallback_dir.join(&filename);
+    if is_valid_cached_file(&fallback_candidate, expected_len) {
+        return Ok(Outcome::Cached(fallback_candidate));
+    }
+
+    let replacements = patch_bytes(&mut rt_bytes, &game_hash)?;
+
+    if let Some(dir) = primary_dir {
+        let dest = dir.join(&filename);
+        if write_atomic_unique(&dest, &rt_bytes, expected_len).is_ok() {
+            cleanup_stale(dir, &filename);
+            return Ok(Outcome::Patched {
+                path: dest,
+                replacements,
+            });
+        }
+    }
+
+    std::fs::create_dir_all(fallback_dir)
+        .map_err(|e| format!("cannot create {}: {e}", fallback_dir.display()))?;
+    write_atomic_unique(&fallback_candidate, &rt_bytes, expected_len)?;
+    cleanup_stale(fallback_dir, &filename);
+    Ok(Outcome::Patched {
+        path: fallback_candidate,
+        replacements,
+    })
+}
+
+/// Atomically writes `data` to `dest` via a process/sequence-unique sibling temp file so concurrent
+/// or interrupted writes never leave a corrupted executable.
+fn write_atomic_unique(dest: &Path, data: &[u8], expected_len: u64) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", dest.display()))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        "{CACHE_PREFIX}{}.{seq}.tmp",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, data).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    match std::fs::rename(&tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            // Another process may have raced to create the exact same content-addressed file.
+            if is_valid_cached_file(dest, expected_len) {
+                Ok(())
+            } else {
+                Err(format!("cannot place {}: {e}", dest.display()))
+            }
+        }
+    }
+}
+
+/// Best-effort removal of older patched runtime copies in `dir` (ignoring files that are in use).
+fn cleanup_stale(dir: &Path, keep_name: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str != keep_name
+            && name_str.starts_with(CACHE_PREFIX)
+            && name_str.ends_with(CACHE_SUFFIX)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "viper-victory-patch-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                if let Ok(entries) = std::fs::read_dir(&self.0) {
+                    for e in entries.flatten() {
+                        let _ = std::fs::set_permissions(
+                            e.path(),
+                            std::fs::Permissions::from_mode(0o755),
+                        );
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fake_victory_binary(occurrences: usize) -> Vec<u8> {
+        let mut out = b"MZ\x90\x00fake-victory-header".to_vec();
+        for i in 0..occurrences {
+            out.extend_from_slice(format!("---section-{i}---").as_bytes());
+            out.extend_from_slice(RETAIL_BUILD.as_bytes());
+            out.extend_from_slice(b"\x00\x00padding");
+        }
+        out
+    }
+
+    #[test]
+    fn patch_bytes_replaces_all_occurrences_preserving_length() {
+        let new_hash = blake3::hash(b"modded-game-exe").to_hex().to_string();
+        let mut buf = fake_victory_binary(2);
+        let orig_len = buf.len();
+
+        let count = patch_bytes(&mut buf, &new_hash).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(buf.len(), orig_len);
+        assert!(!contains_retail_hash(&buf));
+        assert_eq!(
+            buf.windows(64)
+                .filter(|w| *w == new_hash.as_bytes())
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn patch_bytes_handles_zero_occurrences_and_rejects_bad_hash() {
+        let mut buf = b"no hash here at all".to_vec();
+        let valid = "a".repeat(64);
+        assert_eq!(patch_bytes(&mut buf, &valid).unwrap(), 0);
+        assert!(patch_bytes(&mut buf, "too-short").is_err());
+        assert!(patch_bytes(&mut buf, &"A".repeat(64)).is_err());
+        assert!(patch_bytes(&mut buf, &"g".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn prepare_skips_when_runtime_has_no_retail_hash() {
+        let tmp = TempDir::new("no-hash");
+        let rt = tmp.0.join("victory.exe");
+        let exe = tmp.0.join("game.viper");
+        let fallback = tmp.0.join("fallback");
+        std::fs::write(&rt, b"MZ custom runtime without retail hash").unwrap();
+        std::fs::write(&exe, b"modded game bytes").unwrap();
+
+        let out = prepare_with_fallback(&rt, &exe, &fallback).unwrap();
+        assert_eq!(out, Outcome::Unchanged(rt));
+    }
+
+    #[test]
+    fn prepare_patches_beside_runtime_and_reuses_cache() {
+        let tmp = TempDir::new("cache-reuse");
+        let rt_dir = tmp.0.join("rt");
+        let fallback = tmp.0.join("fallback");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let rt = rt_dir.join("victory.exe");
+        let exe = tmp.0.join("game.viper");
+        let rt_orig = fake_victory_binary(2);
+        std::fs::write(&rt, &rt_orig).unwrap();
+        std::fs::write(&exe, b"modded game v1").unwrap();
+
+        // First call creates a patched copy beside rt without touching rt.
+        let first = prepare_with_fallback(&rt, &exe, &fallback).unwrap();
+        let patched_path = match &first {
+            Outcome::Patched { path, replacements } => {
+                assert_eq!(*replacements, 2);
+                assert_eq!(path.parent(), Some(rt_dir.as_path()));
+                path.clone()
+            }
+            other => panic!("expected Patched, got {other:?}"),
+        };
+        assert_eq!(std::fs::read(&rt).unwrap(), rt_orig, "original victory.exe must not be modified");
+
+        let expected_hash = blake3_hex_file(&exe).unwrap();
+        let patched_bytes = std::fs::read(&patched_path).unwrap();
+        assert_eq!(patched_bytes.len(), rt_orig.len());
+        assert!(!contains_retail_hash(&patched_bytes));
+        assert_eq!(
+            patched_bytes
+                .windows(64)
+                .filter(|w| *w == expected_hash.as_bytes())
+                .count(),
+            2
+        );
+
+        // Second call with unchanged inputs reuses the cached file.
+        let second = prepare_with_fallback(&rt, &exe, &fallback).unwrap();
+        assert_eq!(second, Outcome::Cached(patched_path.clone()));
+
+        // Updating the modded game exe regenerates the cached copy and removes the stale one.
+        std::fs::write(&exe, b"modded game v2").unwrap();
+        let third = prepare_with_fallback(&rt, &exe, &fallback).unwrap();
+        let new_path = match &third {
+            Outcome::Patched { path, replacements } => {
+                assert_eq!(*replacements, 2);
+                assert_ne!(path, &patched_path);
+                path.clone()
+            }
+            other => panic!("expected Patched after game exe change, got {other:?}"),
+        };
+        assert!(!patched_path.exists(), "stale cached copy should be cleaned up");
+        assert!(new_path.is_file());
+
+        // Updating victory.exe also regenerates the cached copy and removes the previous one.
+        std::fs::write(&rt, fake_victory_binary(3)).unwrap();
+        let fourth = prepare_with_fallback(&rt, &exe, &fallback).unwrap();
+        match &fourth {
+            Outcome::Patched { path, replacements } => {
+                assert_eq!(*replacements, 3);
+                assert_ne!(path, &new_path);
+                assert!(!new_path.exists(), "stale cached copy should be cleaned up");
+            }
+            other => panic!("expected Patched after victory.exe change, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_falls_back_when_runtime_dir_is_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new("readonly-fallback");
+        let rt_dir = tmp.0.join("readonly-rt");
+        let fallback = tmp.0.join("fallback");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let rt = rt_dir.join("victory.exe");
+        let exe = tmp.0.join("game.viper");
+        std::fs::write(&rt, fake_victory_binary(2)).unwrap();
+        std::fs::write(&exe, b"modded game bytes").unwrap();
+
+        std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let first = prepare_with_fallback(&rt, &exe, &fallback).unwrap();
+        let patched_path = match &first {
+            Outcome::Patched { path, replacements } => {
+                assert_eq!(*replacements, 2);
+                assert_eq!(path.parent(), Some(fallback.as_path()));
+                path.clone()
+            }
+            other => panic!("expected fallback Patched, got {other:?}"),
+        };
+
+        // Subsequent call finds the cached file in the fallback dir.
+        let second = prepare_with_fallback(&rt, &exe, &fallback).unwrap();
+        assert_eq!(second, Outcome::Cached(patched_path));
+    }
+
+    #[test]
+    fn resolve_runtime_exe_unwraps_kelvaroq_wrapper() {
+        let tmp = TempDir::new("kelvaroq-wrap");
+        let wrapper = tmp.0.join("Kelvaroq.exe");
+        let native_dir = tmp.0.join("native");
+        std::fs::create_dir_all(&native_dir).unwrap();
+        let engine = native_dir.join("kelvaroq-engine.exe");
+        std::fs::write(&wrapper, b"gui").unwrap();
+        std::fs::write(&engine, b"engine").unwrap();
+
+        assert_eq!(resolve_runtime_exe(&wrapper), engine);
+        assert_eq!(resolve_runtime_exe(&engine), engine);
+
+        let plain = tmp.0.join("other").join("victory.exe");
+        assert_eq!(resolve_runtime_exe(&plain), plain);
+    }
+}
