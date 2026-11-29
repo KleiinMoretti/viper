@@ -1300,21 +1300,15 @@ fn evaluate(b: &KeyBindings, ctx: PlayContext, raw: InputState) -> TickPlan {
                 pad_buttons |= PAD_MENU;
             }
             if down(b.phone_up) || mv_fwd {
-                set(FrontendUp);
-                set(GameMenuUp);
                 pad_buttons |= PAD_UP;
             }
             if down(b.phone_down) || mv_back {
-                set(FrontendDown);
-                set(GameMenuDown);
                 pad_buttons |= PAD_DOWN;
             }
             if down(b.phone_left) || mv_left {
-                set(FrontendLeft);
                 pad_buttons |= PAD_LEFT;
             }
             if down(b.phone_right) || mv_right {
-                set(FrontendRight);
                 pad_buttons |= PAD_RIGHT;
             }
             if down(b.map) {

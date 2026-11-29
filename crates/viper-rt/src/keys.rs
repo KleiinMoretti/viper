@@ -300,13 +300,25 @@ impl KeyState for KeyTable {
     }
 }
 
-/// Copies the current state of the game's keyboard table. Reading it from any thread is harmless
-/// (plain bytes); the copy keeps one poll consistent while the game flips buffers.
+/// Copies the current keyboard state.
+///
+/// When the game window has focus, reads physical Windows key state via `GetAsyncKeyState` alone
+/// (single zero-lag source of truth, avoiding double key presses from OR-merging with the game's
+/// delayed `KEYBOARD_STATE` buffer). Falls back to `KEYBOARD_STATE` only when unfocused.
 ///
 /// Only meaningful inside a patched game.
 pub fn read_game_keyboard() -> KeyTable {
     use crate::link::game_addr;
-    use viper_layout::game::{KEYBOARD_BUFFER, KEYBOARD_CURRENT, KEYBOARD_STATE};
+    use viper_layout::game::{KEYBOARD_BUFFER, KEYBOARD_CURRENT, KEYBOARD_STATE, KEY_DOWN};
+    if crate::win32::focused_window().is_some() {
+        let mut table = KeyTable([0u8; KEYBOARD_BUFFER]);
+        for vk in 0x08u8..=0xFEu8 {
+            if crate::win32::async_key_down(i32::from(vk)) {
+                table.0[vk as usize] = KEY_DOWN;
+            }
+        }
+        return table;
+    }
     // SAFETY: the patcher verified the instruction that references both globals; they are static
     // data of the game image.
     unsafe {
