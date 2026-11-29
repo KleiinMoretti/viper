@@ -45,10 +45,40 @@ use crate::fetch;
 use crate::signed::{self, sha256_hex, FileEntry, MAX_DOC, PLATFORM};
 use crate::store;
 
-/// Where the newest release's files are published (GitHub).
-pub const RELEASES_URL: &str = "https://github.com/viper-community/viper/releases/latest/download";
+/// Where the newest release's files are published (GitLab).
+pub const RELEASES_URL: &str = "https://gitlab.com/viper-mods-group/viper/-/releases/permalink/latest/downloads";
 /// Redundant mirror for signed update manifests & beta binaries (Cloudflare).
 pub const CLOUDFLARE_RELEASES_URL: &str = "https://viper-marketplace.viper-mods.workers.dev/releases/latest";
+/// Redundant mirror of the GitLab releases (Codeberg).
+pub const CODEBERG_RELEASES_URL: &str = "https://codeberg.org/viper-community/viper/releases/download/latest";
+
+/// Where release `tag`'s file `name` can also be downloaded: GitLab, Codeberg and Cloudflare.
+/// Every download is checked against the signed manifest's hash, so any copy will do.
+fn mirror_urls(tag: &str, name: &str) -> [String; 3] {
+    [
+        format!("https://gitlab.com/viper-mods-group/viper/-/releases/{tag}/downloads/{name}"),
+        format!("https://codeberg.org/viper-community/viper/releases/download/{tag}/{name}"),
+        format!("https://viper-marketplace.viper-mods.workers.dev/releases/{tag}/{name}"),
+    ]
+}
+
+/// Downloads `url` and checks it; if that fails, tries the same file of release `v{version}` on
+/// the mirrors.
+fn get_checked_mirrored(url: &str, version: &str, size: u64, sha256: &str) -> Result<Vec<u8>, String> {
+    let first = match fetch::get_checked(url, size, sha256) {
+        Ok(d) => return Ok(d),
+        Err(e) => e,
+    };
+    let name = url.rsplit('/').next().unwrap_or(url);
+    for m in mirror_urls(&format!("v{version}"), name) {
+        if m != url {
+            if let Ok(d) = fetch::get_checked(&m, size, sha256) {
+                return Ok(d);
+            }
+        }
+    }
+    Err(first)
+}
 /// The newest release's manifest.
 pub const MANIFEST_FILE: &str = "update-v1.toml";
 /// Points the updater and the store at another http(s) folder holding `update-v1.toml`,
@@ -427,7 +457,8 @@ pub fn check_offer_now(dir: &Path, opts: &Options) -> Result<Option<Offer>, Stri
 }
 
 /// Fetches and verifies the signed update manifest from `manifest_url` — and, when using the
-/// default GitHub URL, also checks [`CLOUDFLARE_RELEASES_URL`] in parallel for redundancy —
+/// default GitLab URL, also checks [`CLOUDFLARE_RELEASES_URL`] and [`CODEBERG_RELEASES_URL`] in
+/// parallel for redundancy —
 /// returning the newest validly signed manifest for `active_group`.
 fn fetch_best_manifest(
     manifest_url: &str,
@@ -439,6 +470,7 @@ fn fetch_best_manifest(
     let mut urls = vec![manifest_url.to_string()];
     if manifest_url == default_url {
         urls.push(format!("{CLOUDFLARE_RELEASES_URL}/{MANIFEST_FILE}"));
+        urls.push(format!("{CODEBERG_RELEASES_URL}/{MANIFEST_FILE}"));
     }
 
     let results: Vec<Result<Option<signed::UpdateManifest>, String>> = std::thread::scope(|s| {
@@ -683,7 +715,7 @@ fn install(dir: &Path, files: &[FileEntry], version: &str, opts: &Options) -> Re
                 if !zips.iter().any(|(u, _)| *u == f.url) {
                     let name = f.url.rsplit('/').next().unwrap_or(&f.url);
                     log(&format!("  downloading {name} ({} KiB)", zsize.div_ceil(1024)));
-                    zips.push((f.url.clone(), fetch::get_checked(&f.url, zsize, zsha)?));
+                    zips.push((f.url.clone(), get_checked_mirrored(&f.url, version, zsize, zsha)?));
                 }
                 let zip = &zips.iter().find(|(u, _)| *u == f.url).expect("just added").1;
                 fetch::zip_member(zip, member, f.size, &f.sha256)?
@@ -691,7 +723,7 @@ fn install(dir: &Path, files: &[FileEntry], version: &str, opts: &Options) -> Re
             (Some(_), _, _) => return Err(format!("{}: comes from a zip with no checksum", f.path)),
             _ => {
                 log(&format!("  downloading {} ({} KiB)", f.path, f.size.div_ceil(1024)));
-                fetch::get_checked(&f.url, f.size, &f.sha256)?
+                get_checked_mirrored(&f.url, version, f.size, &f.sha256)?
             }
         };
         got.push((dir.join(&f.path), data));

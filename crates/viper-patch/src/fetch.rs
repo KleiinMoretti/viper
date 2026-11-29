@@ -228,7 +228,7 @@ mod tests {
     #[ignore = "needs the network"]
     fn a_missing_file_is_not_found() {
         let e = get(
-            "https://github.com/viper-community/viper/releases/download/v0.0.0-none/update-v1.toml",
+            "https://gitlab.com/viper-mods-group/viper/-/releases/v0.0.0-none/downloads/update-v1.toml",
             1 << 20,
         )
         .unwrap_err();
