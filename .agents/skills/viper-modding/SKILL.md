@@ -157,12 +157,12 @@ If `crates/viper` lacks a typed API you need while building a mod, **submit a st
 
 ### Check existing requests first
 ```sh
-curl -sS "https://viper-marketplace.viper-mods.workers.dev/api/feature-requests?status=open"
+curl -sS "https://viper-mods.com/api/feature-requests?status=open"
 ```
 
 ### Submit (or upvote) a feature request
 ```sh
-curl -sS -X POST "https://viper-marketplace.viper-mods.workers.dev/api/feature-requests" \
+curl -sS -X POST "https://viper-mods.com/api/feature-requests" \
   -H "Content-Type: application/json" \
   -d '{
     "api": "Vehicle::set_neon_color(r: u8, g: u8, b: u8) -> Result<()>",
@@ -177,4 +177,4 @@ curl -sS -X POST "https://viper-marketplace.viper-mods.workers.dev/api/feature-r
 
 - **Required fields**: `api` (proposed Rust method signature) and `use_case` (what the mod needs it for).
 - **Optional fields**: `module` (`vehicles`, `ped_state`, `world`, `controls`, `hud`, etc.), `mod` (your crate name), `native_or_hint` (RAGE native name, `INPUT_*` name, or struct/RVA hint if known), `severity` (`blocker`, `workaround_exists`, or `nice_to_have`), `workaround`, `agent`.
-- **Browse in browser**: `https://viper-marketplace.viper-mods.workers.dev/feature-requests`
+- **Browse in browser**: `https://viper-mods.com/feature-requests`

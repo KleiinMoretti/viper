@@ -13,7 +13,7 @@ Trainers, script mods and tools, written in Rust: one `viper.exe`, double-click,
 [![License](https://img.shields.io/badge/license-GPL--3.0%2B-blue?style=for-the-badge)](LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/vpjxTeAgd)
 
-**[Download](https://github.com/viper-community/viper/releases)** · **[AI Agent Modding Skill](.agents/skills/viper-modding/SKILL.md)** · **[Write a mod](docs/writing-a-mod.md)** · **[Feature Requests](https://viper-marketplace.viper-mods.workers.dev/feature-requests)** · **[How it works](docs/architecture.md)** · **[Discord](https://discord.gg/4hbkVNgXy)**
+**[Download](https://github.com/viper-community/viper/releases)** · **[AI Agent Modding Skill](.agents/skills/viper-modding/SKILL.md)** · **[Write a mod](docs/writing-a-mod.md)** · **[Feature Requests](https://viper-mods.com/feature-requests)** · **[How it works](docs/architecture.md)** · **[Discord](https://discord.gg/4hbkVNgXy)**
 
 > **Using a coding agent (Claude Code, Codex, Cursor, Antigravity)?** Point it at **[`.agents/skills/viper-modding/SKILL.md`](.agents/skills/viper-modding/SKILL.md)** — it documents all VIper APIs, fast iteration/reload workflow, custom launcher HTML config UIs (`window.viperMod`), modding tips, and how to export & upload mods to `#mod-showcase`.
 
@@ -162,12 +162,12 @@ it while the game runs; VIper swaps it in within a second, no restart (**[Hot re
 
 If `crates/viper` is missing a typed API you (or your coding agent) need while building a mod, submit a structured feature request directly to the VIper feature-request queue — no account or API key required. Duplicate API names are automatically merged and upvoted.
 
-- **Browse open requests:** [viper-marketplace.viper-mods.workers.dev/feature-requests](https://viper-marketplace.viper-mods.workers.dev/feature-requests)
-- **List as JSON:** `GET https://viper-marketplace.viper-mods.workers.dev/api/feature-requests?status=open`
+- **Browse open requests:** [viper-marketplace.viper-mods.workers.dev/feature-requests](https://viper-mods.com/feature-requests)
+- **List as JSON:** `GET https://viper-mods.com/api/feature-requests?status=open`
 - **Submit or upvote a request:**
 
 ```sh
-curl -sS -X POST "https://viper-marketplace.viper-mods.workers.dev/api/feature-requests" \
+curl -sS -X POST "https://viper-mods.com/api/feature-requests" \
   -H "Content-Type: application/json" \
   -d '{
     "api": "Vehicle::set_neon_color(r: u8, g: u8, b: u8) -> Result<()>",

@@ -6,7 +6,7 @@ export type TabId = "play" | "marketplace" | "installed" | "create" | "upload";
 
 const REPO_URL = "https://github.com/viper-community/viper";
 const DISCORD_URL = "https://discord.gg/4hbkVNgXy";
-const SITE_URL = "https://gtaviper.net";
+const SITE_URL = "https://viper-mods.com";
 const MODS_SITE_URL = "https://bit.ly/viper-mods";
 const CREATE_MOD_PROMPT = `Read the VIper repo (${REPO_URL}) and mod development skill (.agents/skills/viper-modding/SKILL.md) and build a mod that ...`;
 
@@ -200,7 +200,7 @@ const DEMO_STATE: LauncherState = {
       description: "Turns every pedestrian in the world into Mandy.",
       file: "viper_everyone_is_mandy.dll",
       size: 327680,
-      thumbnailUrl: "https://viper-marketplace.viper-mods.workers.dev/thumbnails/everyone-is-mandy.jpg",
+      thumbnailUrl: "https://viper-mods.com/thumbnails/everyone-is-mandy.jpg",
       source: "https://github.com/viper-community/viper",
       license: "GPL-3.0-or-later",
       installed: null,
@@ -217,7 +217,7 @@ const DEMO_STATE: LauncherState = {
       description: "Stream your Spotify playlists directly through the in-game car radio wheel.",
       file: "viper_spotify_radio.dll",
       size: 279040,
-      thumbnailUrl: "https://viper-marketplace.viper-mods.workers.dev/thumbnails/spotify-fm.jpeg",
+      thumbnailUrl: "https://viper-mods.com/thumbnails/spotify-fm.jpeg",
       source: "https://github.com/viper-community/viper/tree/main/mods/examples/spotify-radio",
       license: "GPL-3.0-or-later",
       installed: null,
@@ -234,7 +234,7 @@ const DEMO_STATE: LauncherState = {
       description: "Switch seamlessly between third-person and true first-person camera on foot and in vehicles.",
       file: "viper_first_person_toggle.dll",
       size: 285184,
-      thumbnailUrl: "https://viper-marketplace.viper-mods.workers.dev/thumbnails/first-person-toggle.jpeg",
+      thumbnailUrl: "https://viper-mods.com/thumbnails/first-person-toggle.jpeg",
       source: "https://github.com/viper-community/viper/tree/main/mods/examples/first-person-toggle",
       license: "GPL-3.0-or-later",
       installed: null,
@@ -251,7 +251,7 @@ const DEMO_STATE: LauncherState = {
       description: "Choose and customize your criminal reputation profile and behavior presets.",
       file: "viper_criminal_profile_selector.dll",
       size: 287232,
-      thumbnailUrl: "https://viper-marketplace.viper-mods.workers.dev/thumbnails/criminal-profile-selector.jpeg",
+      thumbnailUrl: "https://viper-mods.com/thumbnails/criminal-profile-selector.jpeg",
       source: "https://github.com/viper-community/viper/tree/main/mods/examples/criminal-profile-selector",
       license: "GPL-3.0-or-later",
       installed: null,
@@ -268,7 +268,7 @@ const DEMO_STATE: LauncherState = {
       description: "Carry every weapon in the wheel with unlimited ammo and instant loadout switching.",
       file: "viper_unlimited_weapons.dll",
       size: 300544,
-      thumbnailUrl: "https://viper-marketplace.viper-mods.workers.dev/thumbnails/unlimited-weapons.jpeg",
+      thumbnailUrl: "https://viper-mods.com/thumbnails/unlimited-weapons.jpeg",
       source: "https://github.com/viper-community/viper/tree/main/mods/examples/unlimited-weapons",
       license: "GPL-3.0-or-later",
       installed: null,
@@ -285,7 +285,7 @@ const DEMO_STATE: LauncherState = {
       description: "Reveal and unlock the entire State of Leonida map with all regions and landmarks visible.",
       file: "viper_unlock_map.dll",
       size: 304128,
-      thumbnailUrl: "https://viper-marketplace.viper-mods.workers.dev/thumbnails/unlock-map.jpeg",
+      thumbnailUrl: "https://viper-mods.com/thumbnails/unlock-map.jpeg",
       source: "https://github.com/viper-community/viper/tree/main/mods/examples/unlock-map",
       license: "GPL-3.0-or-later",
       installed: null,
@@ -1123,10 +1123,10 @@ export default function App() {
               type="button"
               className="mods-banner-row"
               onClick={() => send({ type: "open_url", url: SITE_URL })}
-              title="Open https://gtaviper.net"
+              title="Open https://viper-mods.com"
             >
               <span className="mods-banner-url">
-                <span>gtaviper.net</span>
+                <span>viper-mods.com</span>
                 <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
                   <path
                     d="M5.5 3.5H12.5V10.5M12.5 3.5L3.5 12.5"
@@ -1163,7 +1163,7 @@ export default function App() {
             type="button"
             className="mods-banner-link compact"
             onClick={() => send({ type: "open_url", url: SITE_URL })}
-            title="Open https://gtaviper.net"
+            title="Open https://viper-mods.com"
           >
             <svg viewBox="0 0 16 16" width="18" height="18" fill="none" aria-hidden="true">
               <path

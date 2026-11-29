@@ -38,10 +38,10 @@ use wry::{Rect as WryRect, WebView, WebViewBuilder};
 /// Embedded single-file React launcher UI built from `crates/viper-play/ui`.
 const UI_HTML: &str = include_str!("../ui/dist/index.html");
 
-/// Default Cloudflare Mod Marketplace catalog URL (fallback if signed store-v1.toml is unavailable).
-const MARKETPLACE_JSON_URL: &str = "https://viper-marketplace.viper-mods.workers.dev/mods.json";
-/// Cloudflare Mod Suggestions upload endpoint (uploads under "Suggestion" tag, hidden from users).
-const SUGGESTIONS_URL: &str = "https://viper-marketplace.viper-mods.workers.dev/suggestions";
+/// Default Mod Marketplace catalog URL (fallback if signed store-v1.toml is unavailable).
+const MARKETPLACE_JSON_URL: &str = "https://viper-mods.com/mods.json";
+/// Mod Suggestions upload endpoint (uploads under "Suggestion" tag, hidden from users).
+const SUGGESTIONS_URL: &str = "https://viper-mods.com/suggestions";
 
 /// A step's state, shown before its name.
 #[derive(Clone, Copy, PartialEq)]
@@ -719,7 +719,7 @@ fn remove_from_cloudflare(game_dir: &Path, id: &str, cached: Option<UiStoreMod>)
     Ok(format!("Removed {}", m.name))
 }
 
-/// Fetches the Mod Marketplace catalog directly from the Cloudflare Marketplace JSON endpoint
+/// Fetches the Mod Marketplace catalog directly from the Marketplace JSON endpoint
 /// (tracking per-mod versions & SHA-256 against `game_dir/mods` when `game_dir` is known).
 fn fetch_store_mods(game_dir: Option<&Path>) -> Result<Vec<UiStoreMod>, String> {
     let mut mods = fetch_cloudflare_catalog()?;

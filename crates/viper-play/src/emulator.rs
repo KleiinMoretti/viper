@@ -8,7 +8,7 @@ const MAX_EXE_BYTES: u64 = 128 << 20;
 const UPSTREAM_LATEST_URL: &str =
     "https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest/download/victory.exe";
 const MIRROR_LATEST_URL: &str =
-    "https://viper-marketplace.viper-mods.workers.dev/releases/latest/victory.exe";
+    "https://viper-mods.com/releases/latest/victory.exe";
 
 pub fn exe_path(program_dir: &Path) -> PathBuf {
     program_dir.join(EXE_NAME)
