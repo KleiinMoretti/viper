@@ -111,7 +111,9 @@ impl TaskKind {
     pub const FLEE: Self = Self(55);
     pub const FIGHT: Self = Self(21);
     pub const ENTER_VEHICLE: Self = Self(15);
-    pub const LEAVE_VEHICLE: Self = Self(219);
+    pub const LEAVE_VEHICLE: Self = Self(53);
+    /// A driver's temporary order to its vehicle (`TASK_VEHICLE_TEMP_ACTION`); not a way out.
+    pub const VEHICLE_TEMP_ACTION: Self = Self(219);
     pub const SHOOT: Self = Self(199);
 }
 
@@ -154,6 +156,9 @@ fn task_status(ped: Handle, kind: TaskKind) -> TaskStatus {
     // SAFETY: (Handle, i32) -> i32.
     TaskStatus::from_raw(unsafe { raw::call(&g::GET_SCRIPT_TASK_STATUS, &a, 1) }.i32())
 }
+
+/// Exit flag: out at once, without the exit animation.
+const LEAVE_WARP: u32 = 0x8;
 
 /// The longest a follow task is given for.
 const FOLLOW_MAX_MS: i32 = 60_000;
@@ -329,10 +334,32 @@ impl Ped<'_> {
         self.task(TaskKind::ENTER_VEHICLE)
     }
 
-    /// Gets out of `vehicle`.
+    /// Gets out of `vehicle`: opens the door and climbs out, as a person would (the game's exit
+    /// task; the player's own exit button runs the same task).
     pub fn leave_vehicle(&self, vehicle: &Vehicle<'_>) -> Result<Task> {
+        self.leave_vehicle_with(vehicle, 0)
+    }
+
+    /// Out of `vehicle` at once, without the exit animation (exit flag `0x8`): the ped is put
+    /// on foot next to its seat's door.
+    pub fn leave_vehicle_warp(&self, vehicle: &Vehicle<'_>) -> Result<Task> {
+        self.leave_vehicle_with(vehicle, LEAVE_WARP)
+    }
+
+    /// Gets out of whatever vehicle the ped is in, after `delay` ms; `warp`: at once, without the
+    /// exit animation.
+    pub fn leave_any_vehicle(&self, delay: u32, warp: bool) -> Result<Task> {
         let mut a = Args::new();
-        a.handle(self.handle()?).handle(vehicle.handle()?).u32(0).i32(-1);
+        a.handle(self.handle()?).i32(delay.min(i32::MAX as u32) as i32).u32(if warp { LEAVE_WARP } else { 0 });
+        call(&g::TASK_LEAVE_ANY_VEHICLE, &a);
+        self.task(TaskKind::LEAVE_VEHICLE)
+    }
+
+    /// Gets out of `vehicle` with the game's exit flags (`flags`, bit for bit; 0 is a plain exit).
+    pub fn leave_vehicle_with(&self, vehicle: &Vehicle<'_>, flags: u32) -> Result<Task> {
+        let mut a = Args::new();
+        // ped, vehicle, flags, entity (none), f32 (0), delay ms (0).
+        a.handle(self.handle()?).handle(vehicle.handle()?).u32(flags).handle(Handle::NONE).f32(0.0).i32(0);
         call(&g::TASK_LEAVE_VEHICLE, &a);
         self.task(TaskKind::LEAVE_VEHICLE)
     }

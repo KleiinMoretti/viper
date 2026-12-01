@@ -297,7 +297,8 @@ reacting to something urgent first) or `Done`. The game carries the task out by 
 | `ped.wander()`, `stand_still(Some(ms))`, `turn_to(heading, timeout)`, `face(&e, duration)` | idle behaviours |
 | `ped.flee_from(&e)`, `flee_from_point(p)` | run away and keep away |
 | `ped.fight(&other)`, `fight_nearby(center, radius)` | the game's combat AI (cover, weapons, fists) |
-| `ped.enter_vehicle(&v, Seat::Driver, gait, timeout)`, `leave_vehicle(&v)` | walk up and get in / get out |
+| `ped.enter_vehicle(&v, Seat::Driver, gait, timeout)`, `leave_vehicle(&v)` | walk up and get in / open the door and climb out |
+| `ped.leave_vehicle_warp(&v)`, `leave_any_vehicle(delay, warp)`, `leave_vehicle_with(&v, flags)` | out at once without the animation / out of whatever vehicle it is in / the game's exit flags |
 | `ped.drive_to(&v, at, speed, DrivingStyle::NORMAL, stop_within)`, `cruise(&v, speed, style)` | drive (the ped must be the driver) |
 | `task.cancel(g)`, `ped.clear_tasks()` | stop one task / everything at once |
 | `ped.task_of(TaskKind::FIGHT)` | the status of a task of that kind, whoever gave it |
@@ -786,7 +787,9 @@ The example in `mods/examples/waypoint` is listed this way (built with each rele
 * Tasks: `stand_still`'s status can stay `Running` after its time; in sequences use `then_for`.
   `follow` lasts up to a minute per call (squads give it again). Not yet confirmed in the game:
   `enter_vehicle` (refused at once in every test so far, which all ran during story missions),
-  `leave_vehicle`, `drive_to`, `cruise`, and so a squad following its leader into a vehicle.
+  `drive_to`, `cruise`, and so a squad following its leader into a vehicle. `leave_vehicle` is
+  confirmed for script peds (out in about 2 s, `leave_vehicle_warp` in under 0.5 s); an ambient
+  ped's own AI may walk it back in afterwards.
   The game's own task sequences and ped groups need a running script and are not used: VIper's
   `TaskSequence` and `Squad` do the same from timers.
 * Not yet confirmed in the game: `select_weapon` and `drop_weapon` on screen, `holster_weapon`.
