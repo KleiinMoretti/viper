@@ -11,7 +11,7 @@ Trainers, script mods and tools, written in Rust: one `viper.exe`, double-click,
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-00a2ed?style=for-the-badge&logo=windows)
 ![Rust](https://img.shields.io/badge/Rust-SDK-dea584?style=for-the-badge&logo=rust)
 [![License](https://img.shields.io/badge/license-GPL--3.0%2B-blue?style=for-the-badge)](LICENSE)
-[![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/vpjxTeAgd)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/4hbkVNgXy)
 
 **[Download](https://github.com/viper-community/viper/releases)** · **[AI Agent Modding Skill](.agents/skills/viper-modding/SKILL.md)** · **[Write a mod](docs/writing-a-mod.md)** · **[Feature Requests](https://viper-mods.com/feature-requests)** · **[How it works](docs/architecture.md)** · **[Discord](https://discord.gg/4hbkVNgXy)**
 
@@ -64,7 +64,7 @@ Next time, click `viper.exe` again too.
 | -------- | -------- | -------- |
 |          |          |          |
 
-Be the first to make a mod and send it to us! (Look for the admins in [discord server](https://discord.gg/vpjxTeAgd))
+Be the first to make a mod and send it to us! (Look for the admins in [discord server](https://discord.gg/4hbkVNgXy))
 
 ## How to Add Mods
 Viper creates a `/mods` folder in the game folder. Any DLL you put there will be loaded as a viper mod.

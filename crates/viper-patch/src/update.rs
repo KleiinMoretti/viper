@@ -51,14 +51,17 @@ pub const RELEASES_URL: &str = "https://gitlab.com/viper-mods-group/viper/-/rele
 pub const SITE_RELEASES_URL: &str = "https://viper-mods.com/releases/latest";
 /// Redundant mirror of the GitLab releases (Codeberg).
 pub const CODEBERG_RELEASES_URL: &str = "https://codeberg.org/viper-community/viper/releases/download/latest";
+/// Redundant mirror of the releases (GitHub).
+pub const GITHUB_RELEASES_URL: &str = "https://github.com/viper-community/viper/releases/latest/download";
 
-/// Where release `tag`'s file `name` can also be downloaded: GitLab, Codeberg and viper-mods.com.
-/// Every download is checked against the signed manifest's hash, so any copy will do.
-fn mirror_urls(tag: &str, name: &str) -> [String; 3] {
+/// Where release `tag`'s file `name` can also be downloaded: GitLab, Codeberg, viper-mods.com and
+/// GitHub. Every download is checked against the signed manifest's hash, so any copy will do.
+fn mirror_urls(tag: &str, name: &str) -> [String; 4] {
     [
         format!("https://gitlab.com/viper-mods-group/viper/-/releases/{tag}/downloads/{name}"),
         format!("https://codeberg.org/viper-community/viper/releases/download/{tag}/{name}"),
         format!("https://viper-mods.com/releases/{tag}/{name}"),
+        format!("https://github.com/viper-community/viper/releases/download/{tag}/{name}"),
     ]
 }
 
@@ -457,7 +460,7 @@ pub fn check_offer_now(dir: &Path, opts: &Options) -> Result<Option<Offer>, Stri
 }
 
 /// Fetches and verifies the signed update manifest from `manifest_url` — and, when using the
-/// default GitLab URL, also checks [`SITE_RELEASES_URL`] and [`CODEBERG_RELEASES_URL`] in
+/// default GitLab URL, also checks [`SITE_RELEASES_URL`], [`CODEBERG_RELEASES_URL`] and [`GITHUB_RELEASES_URL`] in
 /// parallel for redundancy —
 /// returning the newest validly signed manifest for `active_group`.
 fn fetch_best_manifest(
@@ -471,6 +474,7 @@ fn fetch_best_manifest(
     if manifest_url == default_url {
         urls.push(format!("{SITE_RELEASES_URL}/{MANIFEST_FILE}"));
         urls.push(format!("{CODEBERG_RELEASES_URL}/{MANIFEST_FILE}"));
+        urls.push(format!("{GITHUB_RELEASES_URL}/{MANIFEST_FILE}"));
     }
 
     let results: Vec<Result<Option<signed::UpdateManifest>, String>> = std::thread::scope(|s| {
