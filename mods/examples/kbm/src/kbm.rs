@@ -89,6 +89,45 @@ const ID_FRONTEND_ACCEPT: usize = 0x18C;
 const ID_GAME_MENU_UP: usize = 0x1AD;
 const ID_GAME_MENU_DOWN: usize = 0x1AE;
 const ID_INTERACT_LOCKON: usize = 0x210;
+// Verified via the static action-name hash table (`ACTION_HASH_TABLE[id] == joaat(name)`).
+#[allow(dead_code)]
+const ID_CELLPHONE_CANCEL: usize = 0x177;
+#[allow(dead_code)]
+const ID_PICKUP_CARRIABLE: usize = 0x24D;
+#[allow(dead_code)]
+const ID_PICKUP_CARRIABLE2: usize = 0x24E;
+#[allow(dead_code)]
+const ID_PICKUP_CARRIABLE_FROM_PARENT: usize = 0x250;
+/// Number of entries in the static action-name hash table (`ACTION_HASH_TABLE`).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+const ACTION_TABLE_LEN: usize = 0x35C;
+
+/// HUD prompt list (the RAGE UI-prompt display list, bottom-right prompts).
+///
+/// `*(PROMPT_HUD)` is the prompt HUD singleton (returned by `sub_1406FAEB0`). Its display list
+/// (`atArray<Entry>`) sits at `+0x48`: count `u32` at `+0x64`, data pointer at `+0x68`. Each entry
+/// is `0x2F8` bytes: label text at `+0x000` (512 bytes), glyph string (`INPUTHC_0x<hash>,...`) at
+/// `+0x200` (64 bytes), action list (`u16 index, u8 scheme, u8 pad` x count) at `+0x2C0`, action
+/// count `i32` at `+0x2D8`, owner `i32` at `+0x2EC` (`-1` = dead), submitted-this-frame flag at
+/// `+0x2F2`, dirty bits at `+0x2F5` (`1` label, `2` glyph, `4` secondary text). The game drops
+/// entries whose owner is `-1` or whose flag is clear (`sub_1406FAEC0`, `sub_1422B04C0`).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(crate) mod hud {
+    pub const PROMPT_HUD: usize = 0x078A_EEE0;
+    pub const LIST_COUNT: usize = 0x64;
+    pub const LIST_DATA: usize = 0x68;
+    pub const ENTRY_SIZE: usize = 0x2F8;
+    pub const ENTRY_LABEL: usize = 0x000;
+    pub const ENTRY_LABEL_CAP: usize = 0x200;
+    pub const ENTRY_GLYPHS: usize = 0x200;
+    pub const ENTRY_ACTIONS: usize = 0x2C0;
+    pub const ENTRY_ACTION_COUNT: usize = 0x2D8;
+    pub const ENTRY_OWNER: usize = 0x2EC;
+    pub const ENTRY_SUBMITTED: usize = 0x2F2;
+    pub const ENTRY_DIRTY: usize = 0x2F5;
+    pub const MAX_ENTRIES: u32 = 64;
+    pub const MAX_ACTIONS: i32 = 6;
+}
 
 /// One 48-byte `CControl` action row (`row[1]` = current f32, `row[3]` = previous f32).
 type ActionRow = [u32; 12];
@@ -880,6 +919,13 @@ pub struct KeyBindings {
     pub phone_back: Bind,
     pub menu_select: Bind,
     pub menu_back: Bind,
+    /// Front-end menu Xbox X / Y / LB / RB / L3 / R3 (pause-menu footer, map, tabs, profile).
+    pub menu_x: Bind,
+    pub menu_y: Bind,
+    pub menu_tab_left: Bind,
+    pub menu_tab_right: Bind,
+    pub menu_lstick: Bind,
+    pub menu_rstick: Bind,
     pub character_wheel: Bind,
 }
 
@@ -940,6 +986,12 @@ impl KeyBindings {
                 phone_back: Bind::Backspace,
                 menu_select: Bind::Enter,
                 menu_back: Bind::Backspace,
+                menu_x: Bind::R,
+                menu_y: Bind::F,
+                menu_tab_left: Bind::Q,
+                menu_tab_right: Bind::E,
+                menu_lstick: Bind::C,
+                menu_rstick: Bind::V,
                 character_wheel: Bind::N,
             },
             Layout::Classic => Self {
@@ -1056,11 +1108,16 @@ impl KeyBindings {
         load!("bind_phone_back", phone_back);
         load!("bind_menu_select", menu_select);
         load!("bind_menu_back", menu_back);
+        load!("bind_menu_x", menu_x);
+        load!("bind_menu_y", menu_y);
+        load!("bind_menu_tab_left", menu_tab_left);
+        load!("bind_menu_tab_right", menu_tab_right);
+        load!("bind_menu_lstick", menu_lstick);
+        load!("bind_menu_rstick", menu_rstick);
         load!("bind_character_wheel", character_wheel);
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    fn all_binds(&self) -> [Bind; 55] {
+    pub(crate) fn all_binds(&self) -> [Bind; 61] {
         [
             self.move_forward,
             self.move_back,
@@ -1113,6 +1170,12 @@ impl KeyBindings {
             self.phone_back,
             self.menu_select,
             self.menu_back,
+            self.menu_x,
+            self.menu_y,
+            self.menu_tab_left,
+            self.menu_tab_right,
+            self.menu_lstick,
+            self.menu_rstick,
             self.character_wheel,
             // Fixed auxiliary keys (bicycle bell & LeftHanded parachute brakes).
             if self.layout == Layout::LeftHanded {
@@ -1170,6 +1233,55 @@ pub(crate) enum PlayContext {
     Vehicle { is_driver: bool, vehicle_kind: u8 },
 }
 
+/// What the game is currently asking for, read from its own HUD prompt list each tick.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PromptState {
+    /// The phone is up (its `INPUT_CELLPHONE_CANCEL` "Exit" prompt is on screen).
+    pub phone_open: bool,
+    /// The phone is up by the game's own state, prompt or not (its passcode screen shows none).
+    pub phone_up: bool,
+    /// A weapon pickup prompt (`INPUT_PICKUP`, Xbox LB) is on screen.
+    pub pickup_weapon: bool,
+    /// A body / carriable pickup prompt (`INPUT_PICKUP_CARRIABLE*`, Xbox Y) is on screen.
+    pub pickup_body: bool,
+}
+
+#[allow(dead_code)]
+impl PromptState {
+    fn encode(self) -> u8 {
+        u8::from(self.phone_open)
+            | (u8::from(self.pickup_weapon) << 1)
+            | (u8::from(self.pickup_body) << 2)
+            | (u8::from(self.phone_up) << 3)
+    }
+
+    fn decode(v: u8) -> Self {
+        Self {
+            phone_open: v & 1 != 0,
+            pickup_weapon: v & 2 != 0,
+            pickup_body: v & 4 != 0,
+            phone_up: v & 8 != 0,
+        }
+    }
+
+    /// Whether the phone is up by either signal: its exit prompt or the game's phone state.
+    pub(crate) fn phone(self) -> bool {
+        self.phone_open || self.phone_up
+    }
+
+    /// Folds one on-screen prompt action (by action id) into the state.
+    pub(crate) fn note_action(&mut self, action_id: usize) {
+        match action_id {
+            ID_CELLPHONE_CANCEL => self.phone_open = true,
+            ID_PICKUP => self.pickup_weapon = true,
+            ID_PICKUP_CARRIABLE | ID_PICKUP_CARRIABLE2 | ID_PICKUP_CARRIABLE_FROM_PARENT => {
+                self.pickup_body = true
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Snapshot of physical keyboard + mouse inputs for one tick (supports any Win32 VK + wheel).
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1190,7 +1302,6 @@ impl InputState {
         (self.vk_bits[(vk >> 6) as usize] & (1u64 << (vk & 63))) != 0
     }
 
-    #[cfg(test)]
     fn press(&mut self, bind: Bind) -> &mut Self {
         match bind {
             Bind::None => {}
@@ -1270,8 +1381,74 @@ struct TickPlan {
     left_trigger: bool,
 }
 
+/// What an Xbox prompt icon stands for on the pad, for [`bind_for_pad`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadSource {
+    /// GameInput button bits (`PAD_*`).
+    Button(u32),
+    LeftTrigger,
+    RightTrigger,
+}
+
+impl PadSource {
+    pub const A: Self = Self::Button(PAD_A);
+    pub const B: Self = Self::Button(PAD_B);
+    pub const X: Self = Self::Button(PAD_X);
+    pub const Y: Self = Self::Button(PAD_Y);
+    pub const LB: Self = Self::Button(PAD_LB);
+    pub const RB: Self = Self::Button(PAD_RB);
+    pub const LS: Self = Self::Button(PAD_LS);
+    pub const RS: Self = Self::Button(PAD_RS);
+    pub const UP: Self = Self::Button(PAD_UP);
+    pub const DOWN: Self = Self::Button(PAD_DOWN);
+    pub const LEFT: Self = Self::Button(PAD_LEFT);
+    pub const RIGHT: Self = Self::Button(PAD_RIGHT);
+}
+
+/// Whether pressing `bind` alone makes the input layer produce `src` in `ctx`: [`evaluate_with`]
+/// run backwards, so a prompt can only name a key that really does what the prompt says.
+pub fn bind_produces(b: &KeyBindings, ctx: PlayContext, prompts: PromptState, bind: Bind, src: PadSource) -> bool {
+    if bind == Bind::None {
+        return false;
+    }
+    let mut raw = InputState::default();
+    raw.press(bind);
+    let plan = evaluate_with(b, ctx, prompts, raw);
+    match src {
+        PadSource::Button(bits) => plan.pad_buttons & bits != 0,
+        PadSource::LeftTrigger => plan.left_trigger,
+        PadSource::RightTrigger => plan.right_trigger,
+    }
+}
+
+/// Whether pressing `bind` alone drives some pad button or trigger in `ctx`, but not `src`: then a
+/// prompt for `src` naming that key would be wrong. Keys that act only through semantic actions
+/// (unarmed attack, block) don't contradict anything.
+pub fn bind_contradicts(b: &KeyBindings, ctx: PlayContext, prompts: PromptState, bind: Bind, src: PadSource) -> bool {
+    let mut raw = InputState::default();
+    raw.press(bind);
+    let plan = evaluate_with(b, ctx, prompts, raw);
+    let drives = plan.pad_buttons != 0 || plan.left_trigger || plan.right_trigger;
+    drives && !bind_produces(b, ctx, prompts, bind, src)
+}
+
+/// A bound key that produces `src` in `ctx` (see [`bind_produces`]). Later bindings in
+/// [`KeyBindings::all_binds`] win: they are the dedicated ones (menu, phone) where the earlier
+/// ones (movement) also drive the same button.
+pub fn bind_for_pad(b: &KeyBindings, ctx: PlayContext, prompts: PromptState, src: PadSource) -> Option<Bind> {
+    b.all_binds().into_iter().rev().find(|&bind| bind_produces(b, ctx, prompts, bind, src))
+}
+
 #[allow(dead_code)]
 fn evaluate(b: &KeyBindings, ctx: PlayContext, raw: InputState) -> TickPlan {
+    evaluate_with(b, ctx, PromptState::default(), raw)
+}
+
+/// As [`evaluate`], also given what the game's HUD prompts currently ask for:
+/// * phone up: the pause key and the aim key close it (Xbox B) instead of pausing / aiming;
+/// * weapon pickup prompt: the interact key picks up (Xbox LB) instead of interacting;
+/// * body pickup prompt: the phone key picks up (Xbox Y) instead of opening the phone.
+fn evaluate_with(b: &KeyBindings, ctx: PlayContext, prompts: PromptState, raw: InputState) -> TickPlan {
     use SemAction::*;
     let mut actions = 0u64;
     let mut set = |a: SemAction| actions |= a.bit();
@@ -1299,6 +1476,10 @@ fn evaluate(b: &KeyBindings, ctx: PlayContext, raw: InputState) -> TickPlan {
                 set(FrontendCancel);
                 pad_buttons |= PAD_MENU;
             }
+            // Drive directional navigation purely through GameInput D-pad bits (`WRITE_BUTTON`);
+            // RAGE9's `CControl` translates `PAD_UP/DOWN/LEFT/RIGHT` into `INPUT_FRONTEND_*` and
+            // `INPUT_GAME_MENU_*` natively — also injecting them via `ACTION_ROW_READ` causes
+            // double-stepping in pause/settings/phone menus.
             if down(b.phone_up) || mv_fwd {
                 pad_buttons |= PAD_UP;
             }
@@ -1315,6 +1496,25 @@ fn evaluate(b: &KeyBindings, ctx: PlayContext, raw: InputState) -> TickPlan {
                 set(Map);
                 pad_buttons |= PAD_VIEW;
             }
+            // Front-end footer buttons (photo studio, add marker, account picker), tabs, sticks.
+            if down(b.menu_x) {
+                pad_buttons |= PAD_X;
+            }
+            if down(b.menu_y) {
+                pad_buttons |= PAD_Y;
+            }
+            if down(b.menu_tab_left) {
+                pad_buttons |= PAD_LB;
+            }
+            if down(b.menu_tab_right) {
+                pad_buttons |= PAD_RB;
+            }
+            if down(b.menu_lstick) {
+                pad_buttons |= PAD_LS;
+            }
+            if down(b.menu_rstick) {
+                pad_buttons |= PAD_RS;
+            }
             TickPlan {
                 actions,
                 pad_buttons,
@@ -1323,14 +1523,26 @@ fn evaluate(b: &KeyBindings, ctx: PlayContext, raw: InputState) -> TickPlan {
         }
         PlayContext::OnFoot { armed, scoped } => {
             let mut pad_buttons = 0u32;
-            if down(b.pause) {
+            let phone_open = prompts.phone();
+            // While the phone is up, Esc and the aim key close it (Xbox B).
+            let phone_close = phone_open && (down(b.pause) || down(b.aim));
+            if phone_close {
+                pad_buttons |= PAD_B;
+            } else if down(b.pause) {
                 pad_buttons |= PAD_MENU;
             }
             if down(b.map) || down(b.camera_switch) {
                 pad_buttons |= PAD_VIEW;
             }
+            // Body pickup prompt (Xbox Y): the phone key picks up instead of opening the phone.
+            let pickup_body = !phone_open && prompts.pickup_body;
             if down(b.phone_open) {
-                pad_buttons |= PAD_UP;
+                if pickup_body {
+                    pad_buttons |= PAD_Y;
+                    set(Pickup);
+                } else {
+                    pad_buttons |= PAD_UP;
+                }
             }
             if down(b.veh_radio_next) || down(b.veh_radio_prev) {
                 set(RadioWheel);
@@ -1365,14 +1577,15 @@ fn evaluate(b: &KeyBindings, ctx: PlayContext, raw: InputState) -> TickPlan {
             // Shoot / Aim / Melee: distinct semantics for armed vs unarmed/melee!
             let mut right_trigger = false;
             let mut left_trigger = false;
-            let aim_down = down(b.aim);
+            // The aim key only closes the phone while it is up: no aim, break-free or block.
+            let aim_down = !phone_open && down(b.aim);
             if aim_down {
                 left_trigger = true;
                 if !armed {
                     pad_buttons |= PAD_X; // Break free from tackle / grapple (Xbox X)
                 }
             }
-            if !armed && down(b.melee_block) {
+            if !armed && down(b.melee_block) && !(phone_open && b.melee_block == b.aim) {
                 set(MeleeBlock);
             }
             if down(b.shoot) {
@@ -1427,7 +1640,13 @@ fn evaluate(b: &KeyBindings, ctx: PlayContext, raw: InputState) -> TickPlan {
                 pad_buttons |= PAD_LB;
             }
             if down(b.interact) {
-                pad_buttons |= PAD_RIGHT;
+                // Weapon pickup prompt (Xbox LB): the interact key picks up instead.
+                if !phone_open && prompts.pickup_weapon {
+                    pad_buttons |= PAD_LB;
+                    set(Pickup);
+                } else {
+                    pad_buttons |= PAD_RIGHT;
+                }
             }
             if down(b.switch_shoulder) && aim_down {
                 set(SwitchShoulder);
@@ -1471,7 +1690,11 @@ fn evaluate(b: &KeyBindings, ctx: PlayContext, raw: InputState) -> TickPlan {
         }
         PlayContext::Vehicle { is_driver, .. } => {
             let mut pad_buttons = 0u32;
-            if down(b.pause) {
+            let phone_open = prompts.phone();
+            // While the phone is up, Esc and the aim key close it (Xbox B).
+            if phone_open && (down(b.pause) || down(b.veh_aim)) {
+                pad_buttons |= PAD_B;
+            } else if down(b.pause) {
                 pad_buttons |= PAD_MENU;
             }
             if down(b.map) || down(b.camera_switch) {
@@ -1522,7 +1745,7 @@ fn evaluate(b: &KeyBindings, ctx: PlayContext, raw: InputState) -> TickPlan {
             if down(b.veh_shoot) {
                 pad_buttons |= PAD_RB;
             }
-            if down(b.veh_aim) {
+            if down(b.veh_aim) && !phone_open {
                 pad_buttons |= PAD_LB;
                 if b.layout == Layout::Classic {
                     set(VehPushbikeFrontBrake);
@@ -1600,6 +1823,7 @@ static LAYOUT: AtomicU8 = AtomicU8::new(1);
 static TRACE: AtomicBool = AtomicBool::new(false);
 static KBM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CURRENT_CTX: AtomicU8 = AtomicU8::new(0);
+static CURRENT_PROMPTS: AtomicU8 = AtomicU8::new(0);
 
 #[allow(dead_code)]
 pub(crate) fn set_active_bindings(bindings: KeyBindings) {
@@ -1684,6 +1908,12 @@ pub(crate) fn current_context() -> PlayContext {
     decode_ctx(CURRENT_CTX.load(Ordering::Relaxed))
 }
 
+/// What the game's HUD prompts asked for on the last input tick (phone up, pickup prompts).
+#[allow(dead_code)]
+pub(crate) fn current_prompts() -> PromptState {
+    PromptState::decode(CURRENT_PROMPTS.load(Ordering::Relaxed))
+}
+
 #[allow(dead_code)]
 pub(crate) fn trace_enabled() -> bool {
     TRACE.load(Ordering::Relaxed)
@@ -1692,7 +1922,7 @@ pub(crate) fn trace_enabled() -> bool {
 // --- Windows x86_64 runtime hooks ---------------------------------------------------------------
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-mod runtime {
+pub(crate) mod runtime {
     use super::*;
     use viper::hooks::{CallSite, HookStatus, TailJumpSite, redirect_with_tail_jumps};
     use viper::host::{self, GWLP_WNDPROC, Hwnd, WM_MOUSEWHEEL};
@@ -1714,6 +1944,11 @@ mod runtime {
     /// bit 0: veh_accel, bit 1: veh_brake, bit 2: has_stick_y, bit 3: in_gameplay.
     static TICK_FLAGS: AtomicU32 = AtomicU32::new(0);
     static TICK_PAD_BUTTONS: AtomicU32 = AtomicU32::new(0);
+    /// Button writes since the last K&M tick. The tick does not run on every screen (e.g. the
+    /// title / profile screen), and then the keyboard fallback's buttons must pass through, or
+    /// Enter could never press A there.
+    static WRITES_SINCE_TICK: AtomicU32 = AtomicU32::new(0);
+    const STALE_WRITES: u32 = 16 * 30;
     static TICK_STICK_X: AtomicU32 = AtomicU32::new(0);
     static TICK_STICK_Y: AtomicU32 = AtomicU32::new(0);
 
@@ -1754,7 +1989,17 @@ mod runtime {
     }
 
     #[inline]
+    /// Switches prompts to controller glyphs; logs why when it changes.
+    fn note_pad_active(why: &str) {
+        if KBM_ACTIVE.swap(false, Ordering::Relaxed) {
+            viper::log!("kbm glyphs -> controller ({why})");
+        }
+    }
+
     fn note_kbm_active() {
+        if !KBM_ACTIVE.load(Ordering::Relaxed) {
+            viper::log!("kbm glyphs -> keyboard");
+        }
         KBM_ACTIVE.store(true, Ordering::Relaxed);
     }
 
@@ -1965,6 +2210,105 @@ mod runtime {
         false
     }
 
+    fn plausible_ptr(p: usize) -> bool {
+        p >= 0x1_0000 && p < 0x7FFF_FFFF_0000 && p & 7 == 0
+    }
+
+    /// `(index, scheme)` the pad's binding table holds for `action_id` (the form HUD prompts store).
+    unsafe fn binding_of(base: usize, action_id: usize) -> (u16, u8) {
+        let p = (base + PAD_ONE + 0x2A50 + 4 * action_id) as *const u8;
+        (p.cast::<u16>().read_unaligned(), p.add(2).read())
+    }
+
+    /// The action id whose binding is `(index, scheme)`, if any.
+    pub(crate) unsafe fn action_id_for(base: usize, index: u16, scheme: u8) -> Option<usize> {
+        if index == 0 || scheme == 0 {
+            return None;
+        }
+        (0..ACTION_TABLE_LEN).find(|&id| binding_of(base, id) == (index, scheme))
+    }
+
+    /// `joaat("INPUT_...")` of `action_id`, from the game's static action-name table.
+    pub(crate) unsafe fn action_name_hash(base: usize, action_id: usize) -> u32 {
+        if action_id >= ACTION_TABLE_LEN {
+            return 0;
+        }
+        ((base + ACTION_HASH_TABLE + 4 * action_id) as *const u32).read_unaligned()
+    }
+
+    /// Calls `f(entry)` for every HUD prompt entry the game is showing this frame.
+    pub(crate) unsafe fn for_each_live_prompt(base: usize, mut f: impl FnMut(*mut u8)) {
+        let hud = ((base + hud::PROMPT_HUD) as *const usize).read_volatile();
+        if !plausible_ptr(hud) {
+            return;
+        }
+        let count = ((hud + hud::LIST_COUNT) as *const u32).read_volatile();
+        let data = ((hud + hud::LIST_DATA) as *const usize).read_volatile();
+        if count == 0 || count > hud::MAX_ENTRIES || !plausible_ptr(data) {
+            return;
+        }
+        for i in 0..count as usize {
+            let e = (data + i * hud::ENTRY_SIZE) as *mut u8;
+            let owner = e.add(hud::ENTRY_OWNER).cast::<i32>().read_volatile();
+            let submitted = e.add(hud::ENTRY_SUBMITTED).read_volatile();
+            if owner != -1 && submitted & 1 != 0 {
+                f(e);
+            }
+        }
+    }
+
+    /// The `(index, scheme)` actions of one HUD prompt entry.
+    pub(crate) unsafe fn prompt_actions(e: *const u8) -> impl Iterator<Item = (u16, u8)> {
+        let n = e.add(hud::ENTRY_ACTION_COUNT).cast::<i32>().read_volatile().clamp(0, hud::MAX_ACTIONS);
+        let list = e.add(hud::ENTRY_ACTIONS);
+        (0..n as usize).map(move |i| {
+            let a = list.add(4 * i);
+            (a.cast::<u16>().read_unaligned(), a.add(2).read())
+        })
+    }
+
+    /// Reads which of the actions we care about have a prompt on screen right now.
+    unsafe fn read_prompt_state(base: usize) -> PromptState {
+        let watched = [
+            ID_CELLPHONE_CANCEL,
+            ID_PICKUP,
+            ID_PICKUP_CARRIABLE,
+            ID_PICKUP_CARRIABLE2,
+            ID_PICKUP_CARRIABLE_FROM_PARENT,
+        ];
+        let bindings = watched.map(|id| (id, binding_of(base, id)));
+        let mut state = PromptState::default();
+        let mut trace_sig = 0u64;
+        for_each_live_prompt(base, |e| {
+            for (index, scheme) in prompt_actions(e) {
+                if index == 0 || scheme == 0 {
+                    continue;
+                }
+                trace_sig = trace_sig.rotate_left(13) ^ (u64::from(index) << 8 | u64::from(scheme));
+                for &(id, bound) in &bindings {
+                    if bound == (index, scheme) {
+                        state.note_action(id);
+                    }
+                }
+            }
+        });
+        if trace_enabled() {
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            if LAST.swap(trace_sig, Ordering::Relaxed) != trace_sig {
+                let mut ids: Vec<(usize, u32)> = Vec::new();
+                for_each_live_prompt(base, |e| {
+                    for (index, scheme) in prompt_actions(e) {
+                        if let Some(id) = action_id_for(base, index, scheme) {
+                            ids.push((id, action_name_hash(base, id)));
+                        }
+                    }
+                });
+                viper::log!("kbm trace      hud prompts {state:?} actions(id, name hash)={ids:x?}");
+            }
+        }
+        state
+    }
+
     unsafe fn read_play_context(base: usize) -> PlayContext {
         let player = ((base + LOCAL_PLAYER) as *const *const u8).read();
         if player.is_null() {
@@ -2032,10 +2376,16 @@ mod runtime {
 
         let ctx = read_play_context(base);
         CURRENT_CTX.store(encode_ctx(ctx), Ordering::Relaxed);
+        let prompts = if ctx == PlayContext::Menu {
+            PromptState::default()
+        } else {
+            read_prompt_state(base)
+        };
+        CURRENT_PROMPTS.store(prompts.encode(), Ordering::Relaxed);
         if raw.any_pressed() {
             note_kbm_active();
         }
-        let plan = evaluate(&bindings, ctx, raw);
+        let plan = evaluate_with(&bindings, ctx, prompts, raw);
 
         if trace_enabled() {
             static LAST_SIG: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -2095,6 +2445,7 @@ mod runtime {
             | (u32::from(plan.stick_y.is_some()) << 2)
             | (u32::from(in_gameplay) << 3);
         TICK_PAD_BUTTONS.store(plan.pad_buttons, Ordering::Release);
+        WRITES_SINCE_TICK.store(0, Ordering::Relaxed);
         TICK_STICK_X.store(plan.stick_x.to_bits(), Ordering::Relaxed);
         TICK_STICK_Y.store(plan.stick_y.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
         TICK_FLAGS.store(flags, Ordering::Release);
@@ -2124,12 +2475,16 @@ mod runtime {
 
     unsafe extern "system" fn write_button(device: *mut u8, button_idx: u32, raw_pressed: u32) {
         let base = IMAGE_BASE.load(Ordering::Acquire);
-        let pressed = if DEVICE_OWNER.load(Ordering::Relaxed) == device as usize {
+        let stale = WRITES_SINCE_TICK.fetch_add(1, Ordering::Relaxed) >= STALE_WRITES;
+        let pressed = if stale {
+            raw_pressed
+        } else if DEVICE_OWNER.load(Ordering::Relaxed) == device as usize {
             if let Some((pad_mask, fallback_vk)) = button_mapping(button_idx) {
-                // If raw_pressed came from a real hardware controller (not VIctory's keyboard fallback),
-                // let it through and flip prompts back to Xbox glyphs; otherwise drive from plan.pad_buttons.
+                // A pressed button whose keyboard fallback key isn't down is a real controller's.
+                // It passes through, but doesn't flip prompts to Xbox glyphs: VIctory's own keyboard
+                // fallback presses these buttons too and hides those keys from `GetAsyncKeyState`,
+                // so only analog sticks / triggers (which a keyboard can't drive) flip the glyphs.
                 if raw_pressed != 0 && !host::async_key_down(fallback_vk) {
-                    KBM_ACTIVE.store(false, Ordering::Relaxed);
                     raw_pressed
                 } else {
                     TICK_PAD_BUTTONS.load(Ordering::Acquire) & pad_mask
@@ -2156,7 +2511,7 @@ mod runtime {
         let flags = TICK_FLAGS.load(Ordering::Acquire);
         let brake = DEVICE_OWNER.load(Ordering::Relaxed) == device as usize && (flags & 2) != 0;
         if !brake && raw > 0.25 {
-            KBM_ACTIVE.store(false, Ordering::Relaxed);
+            note_pad_active("left trigger");
         }
         let write: unsafe extern "system" fn(*mut u8, u32, f32, f32, f32) =
             core::mem::transmute(base + WRITE_TRIGGER as usize);
@@ -2174,7 +2529,7 @@ mod runtime {
         let flags = TICK_FLAGS.load(Ordering::Acquire);
         let accel = DEVICE_OWNER.load(Ordering::Relaxed) == device as usize && (flags & 1) != 0;
         if !accel && raw > 0.25 {
-            KBM_ACTIVE.store(false, Ordering::Relaxed);
+            note_pad_active("right trigger");
         }
         let write: unsafe extern "system" fn(*mut u8, u32, f32, f32, f32) =
             core::mem::transmute(base + WRITE_TRIGGER as usize);
@@ -2200,7 +2555,7 @@ mod runtime {
             let pad_x = if wasd_x { 0.0 } else { x };
             let pad_y = if wasd_y { 0.0 } else { y };
             if kx == 0.0 && ky == 0.0 && (fabs(pad_x) > 0.25 || fabs(pad_y) > 0.25) {
-                KBM_ACTIVE.store(false, Ordering::Relaxed);
+                note_pad_active("left stick");
             }
             (further(pad_x, kx), further(pad_y, ky))
         } else {
@@ -2298,7 +2653,7 @@ mod runtime {
         image_size: usize,
         bindings: KeyBindings,
         trace: bool,
-    ) -> Result<(), String> {
+    ) -> Result<InstallOutcome, String> {
         // Initialize all static state BEFORE patching live code so the very first
         // redirected call sees valid IMAGE_BASE, ACTIVE_BINDINGS, TRACE, and ACTION_IDS.
         IMAGE_BASE.store(image_base, Ordering::Release);
@@ -2390,7 +2745,7 @@ mod runtime {
             replacement: read_melee as *const c_void,
         }];
 
-        // Skip silently if already patched (e.g. by default_emulator.dll or another mod).
+        // Skip if already patched (e.g. by default_emulator.dll or another mod).
         if viper::hooks::is_branch_patched(
             image_base,
             image_size,
@@ -2398,21 +2753,41 @@ mod runtime {
             WRITE_PAD_CONNECTED,
             false,
         ) {
-            return Ok(());
+            return Ok(InstallOutcome::AlreadyOwned);
         }
 
         let ids = resolve_action_ids(image_base);
         *ACTION_IDS.0.get() = ids;
+        for (id, name) in [
+            (ID_PICKUP, "INPUT_PICKUP"),
+            (ID_CELLPHONE_CANCEL, "INPUT_CELLPHONE_CANCEL"),
+            (ID_PICKUP_CARRIABLE, "INPUT_PICKUP_CARRIABLE"),
+            (ID_PICKUP_CARRIABLE2, "INPUT_PICKUP_CARRIABLE2"),
+            (ID_PICKUP_CARRIABLE_FROM_PARENT, "INPUT_PICKUP_CARRIABLE_FROM_PARENT"),
+        ] {
+            if action_name_hash(image_base, id) != viper::hash::joaat(name) {
+                viper::log!("kbm            action table mismatch for {name} (id {id:#x}); prompt detection may misfire");
+            }
+        }
         ACTION_IDS_READY.store(true, Ordering::Release);
 
         match redirect_with_tail_jumps(image_base, image_size, &calls, &jumps)? {
-            HookStatus::AlreadyPatched => return Ok(()),
+            HookStatus::AlreadyPatched => return Ok(InstallOutcome::AlreadyOwned),
             HookStatus::Installed => {}
         }
 
         viper::log!("kbm            native CControl K&M active (layout={:?})", bindings.layout);
-        Ok(())
+        Ok(InstallOutcome::Installed)
     }
+}
+
+/// Outcome of attempting to install the `CControl` Keyboard & Mouse hooks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    /// This module installed and owns the K&M input hooks.
+    Installed,
+    /// Another module already patched `0x007A_42EC` (e.g. `default_emulator.dll` with `VIPER_EMU_KBM=1`).
+    AlreadyOwned,
 }
 
 /// Installs the semantic `CControl` Keyboard & Mouse hooks on a mapped Scarlett 1.0.2.1 image.
@@ -2424,7 +2799,7 @@ pub unsafe fn install(
     image_size: usize,
     bindings: KeyBindings,
     trace: bool,
-) -> Result<(), String> {
+) -> Result<InstallOutcome, String> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
         runtime::install(image_base, image_size, bindings, trace)
@@ -2433,7 +2808,7 @@ pub unsafe fn install(
     {
         let _ = (image_base, image_size, trace);
         set_active_bindings(bindings);
-        Ok(())
+        Ok(InstallOutcome::Installed)
     }
 }
 
@@ -2602,6 +2977,228 @@ mod tests {
         assert_eq!(Bind::Space.display_label(), "Space");
         assert_eq!(Bind::WheelUp.display_label(), "Scroll Up");
         assert_eq!(Bind::None.label(), None);
+    }
+
+    fn foot(armed: bool) -> PlayContext {
+        PlayContext::OnFoot {
+            armed,
+            scoped: false,
+        }
+    }
+
+    const PHONE: PromptState = PromptState {
+        phone_open: true,
+        pickup_weapon: false,
+        pickup_body: false,
+        phone_up: false,
+    };
+
+    /// The phone up with no prompt on screen (its passcode screen).
+    const PHONE_NO_PROMPT: PromptState = PromptState {
+        phone_open: false,
+        pickup_weapon: false,
+        pickup_body: false,
+        phone_up: true,
+    };
+
+    #[test]
+    fn esc_and_rmb_close_the_phone_instead_of_pausing_or_aiming() {
+        let b = KeyBindings::for_layout(Layout::Default);
+        for armed in [false, true] {
+            let esc = evaluate_with(&b, foot(armed), PHONE, InputState::from_binds(&[Bind::Esc]));
+            assert_eq!(esc.pad_buttons & (PAD_B | PAD_MENU), PAD_B);
+
+            let rmb = evaluate_with(&b, foot(armed), PHONE, InputState::from_binds(&[Bind::Rmb]));
+            assert_eq!(rmb.pad_buttons, PAD_B, "no break-free X while closing the phone");
+            assert!(!rmb.left_trigger, "RMB must not aim while the phone is up");
+            assert_eq!(rmb.actions & SemAction::MeleeBlock.bit(), 0);
+        }
+        let veh = PlayContext::Vehicle {
+            is_driver: true,
+            vehicle_kind: 0,
+        };
+        let esc = evaluate_with(&b, veh, PHONE, InputState::from_binds(&[Bind::Esc]));
+        assert_eq!(esc.pad_buttons & (PAD_B | PAD_MENU), PAD_B);
+        let rmb = evaluate_with(&b, veh, PHONE, InputState::from_binds(&[Bind::Rmb]));
+        assert_eq!(rmb.pad_buttons & (PAD_B | PAD_LB), PAD_B);
+    }
+
+    #[test]
+    fn esc_and_rmb_close_the_phone_with_no_prompt_on_screen() {
+        // The passcode screen shows no prompt: the game's phone state alone must be enough.
+        assert!(PHONE_NO_PROMPT.phone() && PHONE.phone() && !PromptState::default().phone());
+        let both = PromptState { phone_up: true, ..PHONE };
+        for layout in [Layout::Default, Layout::Classic] {
+            let b = KeyBindings::for_layout(layout);
+            for state in [PHONE_NO_PROMPT, both] {
+                for armed in [false, true] {
+                    let esc = evaluate_with(&b, foot(armed), state, InputState::from_binds(&[b.pause]));
+                    assert_eq!(esc.pad_buttons & (PAD_B | PAD_MENU), PAD_B, "{layout:?} Esc on foot");
+                    let rmb = evaluate_with(&b, foot(armed), state, InputState::from_binds(&[b.aim]));
+                    assert_ne!(rmb.pad_buttons & PAD_B, 0, "{layout:?} aim key closes the phone");
+                    assert_eq!(rmb.pad_buttons & PAD_X, 0, "no break-free X while closing the phone");
+                    assert!(!rmb.left_trigger, "{layout:?} aim key must not aim while the phone is up");
+                    assert_eq!(rmb.actions & SemAction::MeleeBlock.bit(), 0);
+                }
+                for is_driver in [false, true] {
+                    let veh = PlayContext::Vehicle { is_driver, vehicle_kind: 0 };
+                    let esc = evaluate_with(&b, veh, state, InputState::from_binds(&[b.pause]));
+                    assert_eq!(esc.pad_buttons & (PAD_B | PAD_MENU), PAD_B, "{layout:?} Esc in a vehicle");
+                    let rmb = evaluate_with(&b, veh, state, InputState::from_binds(&[b.veh_aim]));
+                    assert_eq!(rmb.pad_buttons & (PAD_B | PAD_LB), PAD_B, "{layout:?} vehicle aim key");
+                }
+            }
+        }
+        // The phone's pickup-prompt override also follows the game's phone state.
+        let b = KeyBindings::for_layout(Layout::Default);
+        let body = PromptState { pickup_body: true, phone_up: true, ..PromptState::default() };
+        let t = evaluate_with(&b, foot(false), body, InputState::from_binds(&[b.phone_open]));
+        assert_eq!(t.pad_buttons & PAD_Y, 0);
+        // Menus are untouched: Esc there is still the pause/back key.
+        let menu = evaluate_with(&b, PlayContext::Menu, PHONE_NO_PROMPT, InputState::from_binds(&[b.pause]));
+        assert_ne!(menu.pad_buttons & PAD_MENU, 0);
+    }
+
+    #[test]
+    fn esc_and_rmb_keep_their_meaning_without_the_phone() {
+        let b = KeyBindings::for_layout(Layout::Default);
+        let none = PromptState::default();
+        let esc = evaluate_with(&b, foot(true), none, InputState::from_binds(&[Bind::Esc]));
+        assert_eq!(esc.pad_buttons & (PAD_B | PAD_MENU), PAD_MENU);
+        let rmb = evaluate_with(&b, foot(true), none, InputState::from_binds(&[Bind::Rmb]));
+        assert!(rmb.left_trigger);
+        assert_eq!(rmb.pad_buttons & PAD_B, 0);
+        // `evaluate` is `evaluate_with` with no prompts.
+        let plain = evaluate(&b, foot(true), InputState::from_binds(&[Bind::Esc]));
+        assert_eq!(plain.pad_buttons, esc.pad_buttons);
+    }
+
+    #[test]
+    fn e_picks_up_weapons_and_t_picks_up_bodies_only_with_their_prompts() {
+        let b = KeyBindings::for_layout(Layout::Default);
+        let e = InputState::from_binds(&[Bind::E]);
+        let t = InputState::from_binds(&[Bind::T]);
+
+        let weapon = PromptState {
+            pickup_weapon: true,
+            ..PromptState::default()
+        };
+        let p = evaluate_with(&b, foot(false), weapon, e);
+        assert_eq!(p.pad_buttons & (PAD_LB | PAD_RIGHT), PAD_LB);
+        assert_ne!(p.actions & SemAction::Pickup.bit(), 0);
+        // T still opens the phone with only a weapon prompt up.
+        assert_eq!(evaluate_with(&b, foot(false), weapon, t).pad_buttons & (PAD_UP | PAD_Y), PAD_UP);
+
+        let body = PromptState {
+            pickup_body: true,
+            ..PromptState::default()
+        };
+        let p = evaluate_with(&b, foot(true), body, t);
+        assert_eq!(p.pad_buttons & (PAD_Y | PAD_UP), PAD_Y, "no phone while picking up a body");
+        assert_ne!(p.actions & SemAction::Pickup.bit(), 0);
+        // E still interacts with only a body prompt up.
+        assert_eq!(evaluate_with(&b, foot(true), body, e).pad_buttons & (PAD_LB | PAD_RIGHT), PAD_RIGHT);
+
+        // No prompt: E interacts, T opens the phone.
+        let none = PromptState::default();
+        assert_eq!(evaluate_with(&b, foot(false), none, e).pad_buttons & (PAD_LB | PAD_RIGHT), PAD_RIGHT);
+        assert_eq!(evaluate_with(&b, foot(false), none, t).pad_buttons & (PAD_UP | PAD_Y), PAD_UP);
+        // The arrow-key phone_up still sends D-pad up even with a body prompt.
+        let up = InputState::from_binds(&[Bind::Up]);
+        assert_ne!(evaluate_with(&b, foot(false), body, up).pad_buttons & PAD_UP, 0);
+    }
+
+    #[test]
+    fn prompt_state_tracks_watched_actions_and_roundtrips() {
+        let mut s = PromptState::default();
+        s.note_action(ID_ENTER);
+        assert_eq!(s, PromptState::default());
+        s.note_action(ID_CELLPHONE_CANCEL);
+        s.note_action(ID_PICKUP);
+        s.note_action(ID_PICKUP_CARRIABLE_FROM_PARENT);
+        assert_eq!(
+            s,
+            PromptState {
+                phone_open: true,
+                pickup_weapon: true,
+                pickup_body: true,
+                phone_up: false,
+            }
+        );
+        assert_eq!(PromptState::decode(s.encode()), s);
+        let up = PromptState { phone_up: true, ..s };
+        assert_eq!(PromptState::decode(up.encode()), up);
+        assert_eq!(PromptState::decode(PHONE_NO_PROMPT.encode()), PHONE_NO_PROMPT);
+        for id in [ID_PICKUP_CARRIABLE, ID_PICKUP_CARRIABLE2] {
+            let mut b = PromptState::default();
+            b.note_action(id);
+            assert!(b.pickup_body);
+        }
+    }
+
+    #[test]
+    fn menu_keys_drive_footer_tab_and_stick_buttons() {
+        let b = KeyBindings::for_layout(Layout::Default);
+        let press = |binds: &[Bind]| {
+            evaluate(&b, PlayContext::Menu, InputState::from_binds(binds)).pad_buttons
+        };
+        assert_eq!(press(&[Bind::R]), PAD_X);
+        assert_eq!(press(&[Bind::F]), PAD_Y);
+        assert_eq!(press(&[Bind::Q]), PAD_LB);
+        assert_eq!(press(&[Bind::E]), PAD_RB);
+        assert_eq!(press(&[Bind::C]), PAD_LS);
+        assert_eq!(press(&[Bind::V]), PAD_RS);
+        // The existing menu keys are unchanged.
+        assert_eq!(press(&[Bind::Enter]), PAD_A);
+        assert_eq!(press(&[Bind::Backspace]), PAD_B);
+        assert_eq!(press(&[Bind::Esc]), PAD_MENU);
+        assert_eq!(press(&[Bind::M]), PAD_VIEW);
+
+        // The menu-only keys stay out of gameplay: on foot E and V are not RB / R3.
+        let on_foot = evaluate(&b, foot(true), InputState::from_binds(&[Bind::E, Bind::V]));
+        assert_eq!(on_foot.pad_buttons & (PAD_RB | PAD_RS), 0);
+
+        let mut custom = b;
+        custom.apply_settings(|k| match k {
+            "bind_menu_x" => Some("X"),
+            "bind_menu_y" => Some("Tab"),
+            "bind_menu_tab_left" => Some("PageUp"),
+            "bind_menu_rstick" => Some("None"),
+            _ => None,
+        });
+        assert_eq!(custom.menu_x, Bind::X);
+        assert_eq!(custom.menu_y, Bind::Tab);
+        assert_eq!(custom.menu_rstick, Bind::None);
+        let menu = |binds: &[Bind]| {
+            evaluate(&custom, PlayContext::Menu, InputState::from_binds(binds)).pad_buttons
+        };
+        assert_eq!(menu(&[Bind::X]), PAD_X);
+        assert_eq!(menu(&[Bind::Tab]), PAD_Y);
+        assert_eq!(menu(&[Bind::R, Bind::F, Bind::V]), 0);
+        assert_eq!(custom.menu_tab_left, Bind::PageUp);
+        assert_eq!(menu(&[Bind::PageUp]), PAD_LB);
+    }
+
+    #[test]
+    fn menu_directional_keys_emit_pad_dpad_only_without_duplicate_actions() {
+        let b = KeyBindings::for_layout(Layout::Default);
+        for (bind, expected_pad) in [
+            (Bind::Up, PAD_UP),
+            (Bind::Down, PAD_DOWN),
+            (Bind::Left, PAD_LEFT),
+            (Bind::Right, PAD_RIGHT),
+            (Bind::W, PAD_UP),
+            (Bind::S, PAD_DOWN),
+            (Bind::A, PAD_LEFT),
+            (Bind::D, PAD_RIGHT),
+        ] {
+            let plan = evaluate(&b, PlayContext::Menu, InputState::from_binds(&[bind]));
+            assert_eq!(plan.pad_buttons, expected_pad, "bind={bind:?}");
+            assert_eq!(
+                plan.actions, 0,
+                "bind={bind:?} must not duplicate directional SemActions alongside PAD_*"
+            );
+        }
     }
 
     #[test]

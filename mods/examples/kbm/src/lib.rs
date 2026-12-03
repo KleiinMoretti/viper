@@ -21,8 +21,10 @@
 
 extern crate alloc;
 
+mod icon_movie;
 mod kbm;
 mod kbm_prompts;
+mod keycap_art;
 
 use viper::Mod;
 
@@ -76,8 +78,18 @@ fn register(m: &mut Mod) {
     }
 
     // SAFETY: `base..base + size` is the mapped Scarlett 1.0.2.1 game image.
-    if let Err(e) = unsafe { kbm::install(base, size, bindings, trace) } {
-        viper::log!("kbm            not installed: {e}");
+    match unsafe { kbm::install(base, size, bindings, trace) } {
+        Ok(kbm::InstallOutcome::Installed) => {}
+        Ok(kbm::InstallOutcome::AlreadyOwned) => {
+            viper::log!(
+                "kbm            0x007A42EC already patched by another module; skipping kbm_prompts install"
+            );
+            return;
+        }
+        Err(e) => {
+            viper::log!("kbm            not installed: {e}; skipping kbm_prompts install");
+            return;
+        }
     }
 
     if prompts_enabled {
