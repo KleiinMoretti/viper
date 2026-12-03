@@ -44,7 +44,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use viper_rt::hot::{self as h, LinkValues, Stamp, Watcher};
-use viper_rt::layout::{CONFIG_SIZE, HOOK_EXPORT, HOT_DIR, LINK_EXPORT, UNLOAD_EXPORT};
+use viper_rt::layout::{CONFIG_SIZE, GAME_TABLE_EXPORT, HOOK_EXPORT, HOT_DIR, LINK_EXPORT, UNLOAD_EXPORT};
 use viper_rt::{link, sys};
 
 use crate::Mod;
@@ -393,6 +393,12 @@ impl Host {
         };
         // SAFETY: the mod's exported link block, in its writable data.
         unsafe { h::fill_link(link_block as *mut u8, &values) }?;
+        let gt = link::game_table_ptr();
+        if gt != 0 {
+            if let Some(slot) = unsafe { h::find_export(base, GAME_TABLE_EXPORT) } {
+                unsafe { core::ptr::write_volatile(slot as *mut u64, gt) };
+            }
+        }
         // SAFETY: the export `viper::register!` emits, `extern "C" fn() -> i32`.
         let unload = unload.map(|f| unsafe { core::mem::transmute::<usize, UnloadFn>(f) });
         Ok((entry, unload, full))

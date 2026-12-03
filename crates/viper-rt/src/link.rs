@@ -7,9 +7,10 @@
 use core::ptr::{addr_of, read_volatile};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use viper_layout::{Imp, Link, CONFIG_SIZE, LINK_MAGIC};
+use viper_layout::{FieldOff, GameTable, Imp, Link, OptImp, Sym, CONFIG_SIZE, LINK_MAGIC};
 
 static LINK: AtomicPtr<Link> = AtomicPtr::new(core::ptr::null_mut());
+static GAME_TABLE: AtomicPtr<GameTable> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Records where the link block is.
 ///
@@ -17,6 +18,73 @@ static LINK: AtomicPtr<Link> = AtomicPtr::new(core::ptr::null_mut());
 /// `link` must point at the mod's exported link block, valid for the life of the process.
 pub unsafe fn install(link: *const Link) {
     LINK.store(link as *mut Link, Ordering::Release);
+}
+
+/// Records the patcher-filled [`GameTable`] (when the patcher populated `VIPER_GAME_TABLE`).
+///
+/// # Safety
+/// If non-null, `table` must point at a valid [`GameTable`] in `.viper` for the life of the process.
+pub unsafe fn install_game_table(table: *const GameTable) {
+    if !table.is_null() && unsafe { (*table).is_valid() } {
+        GAME_TABLE.store(table as *mut GameTable, Ordering::Release);
+    }
+}
+
+/// The installed [`GameTable`], if the patcher supplied one.
+pub fn game_table() -> Option<&'static GameTable> {
+    let p = GAME_TABLE.load(Ordering::Acquire);
+    if p.is_null() {
+        None
+    } else {
+        // SAFETY: validated on install and immutable for the life of the process.
+        Some(unsafe { &*p })
+    }
+}
+
+/// Raw pointer to the installed [`GameTable`] (0 when none is installed), for hot-reload hosts to
+/// forward to reloaded mods.
+pub fn game_table_ptr() -> u64 {
+    GAME_TABLE.load(Ordering::Acquire) as usize as u64
+}
+
+/// Resolved RVA of `sym` for the running build (from [`GameTable`] if installed and resolved,
+/// falling back to `sym.supported_rva()` when running under a legacy patcher without a table).
+pub fn sym_rva(sym: Sym) -> u32 {
+    match game_table() {
+        Some(t) => t.sym(sym).unwrap_or(0),
+        None => sym.supported_rva(),
+    }
+}
+
+/// Run-time address of `sym` if resolved on the running build, else `None`.
+pub fn try_sym_addr(sym: Sym) -> Option<usize> {
+    let rva = sym_rva(sym);
+    (rva != 0).then(|| game_addr(rva))
+}
+
+/// Run-time address of `sym` (falls back to `sym.supported_rva()` if no [`GameTable`] is present).
+pub fn sym_addr(sym: Sym) -> usize {
+    let rva = match game_table() {
+        Some(t) => t.sym(sym).unwrap_or_else(|| sym.supported_rva()),
+        None => sym.supported_rva(),
+    };
+    game_addr(rva)
+}
+
+/// Resolved struct/vtable byte offset for `field` (or the supported-build default).
+pub fn field_offset(field: FieldOff) -> usize {
+    match game_table() {
+        Some(t) => t.field_offset(field),
+        None => field.supported_offset() as usize,
+    }
+}
+
+/// Whether the running build resolved all subsystems in `mask`.
+pub fn has_capability(mask: u32) -> bool {
+    match game_table() {
+        Some(t) => t.has_capability(mask),
+        None => true,
+    }
 }
 
 fn block() -> *const Link {
@@ -76,16 +144,23 @@ pub(crate) fn import(i: Imp) -> usize {
 }
 
 /// The function behind one of the game's imports that is not in the link block (`IMPORTS`): read
-/// from its import slot as `viper_layout::game::optional_imports` gives it for the running build
-/// (the patcher checked the slot names that import). `None` when the build has no slot for it or
-/// the slot is empty; features built on such an import report themselves unavailable.
+/// from its import slot as resolved in [`GameTable`] (or `viper_layout::game::optional_imports`
+/// when running under an older patcher without a table). `None` when the build has no slot for it
+/// or the slot is empty; features built on such an import report themselves unavailable.
 pub fn optional_import(func: &str) -> Option<usize> {
     if !is_linked() {
         return None;
     }
-    let slot = viper_layout::game::optional_imports(game_timestamp()).iter().find(|s| s.name == func)?;
+    let rva = if let Some(table) = game_table() {
+        OptImp::from_name(func).and_then(|imp| table.opt_import(imp))?
+    } else {
+        viper_layout::game::optional_imports(game_timestamp())
+            .iter()
+            .find(|s| s.name == func)?
+            .rva
+    };
     // SAFETY: an IAT slot of the game image (patcher-checked), filled by the loader before the
     // game ran; plain pointer-sized read.
-    let f = unsafe { read_volatile(game_addr(slot.rva) as *const usize) };
+    let f = unsafe { read_volatile(game_addr(rva) as *const usize) };
     (f != 0).then_some(f)
 }

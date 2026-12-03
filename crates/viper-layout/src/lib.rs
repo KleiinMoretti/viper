@@ -19,6 +19,12 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod game;
+pub mod table;
+
+pub use table::{
+    subsystem, FieldOff, GameTable, OptImp, Sym, ALL_FIELD_OFFS, ALL_SYMS, FIELD_OFF_COUNT, GAME_TABLE_EXPORT, GAME_TABLE_MAGIC, GAME_TABLE_SIZE,
+    GAME_TABLE_VERSION, OPT_IMPORTS, OPT_IMPORT_COUNT, SYM_COUNT,
+};
 
 /// `"VIPRLNK1"`, the first eight bytes of the [`Link`] block.
 pub const LINK_MAGIC: u64 = u64::from_le_bytes(*b"VIPRLNK1");
@@ -28,6 +34,11 @@ pub const ABI_VERSION: u32 = 2;
 pub const LINK_EXPORT: &str = "VIPER_LINK";
 /// Export name of the hook entry the patcher points [`game::Build::input_dispatch`] at.
 pub const HOOK_EXPORT: &str = "viper_input_hook";
+/// Export name of a mod's register-only entry (optional: mods built before it existed lack it, and
+/// register on their first [`HOOK_EXPORT`] call as before). `extern "C" fn()`: registers the mod if
+/// it hasn't yet and does nothing else. The patcher calls it from [`Build::early_dispatch`], so
+/// mods are in before the game's UI boots.
+pub const EARLY_EXPORT: &str = "viper_early_init";
 /// Export name of the function that runs one of a mod's actions by name (optional: mods built
 /// before it existed lack it). `extern "C" fn(name: *const u8, len: usize) -> i32`, see
 /// `viper::__private::queue_action` for the result codes.
@@ -299,6 +310,10 @@ pub struct Build {
     pub preferred_base: u64,
     /// The game code the patcher hooks with [`HOOK_EXPORT`].
     pub input_dispatch: Hook,
+    /// A branch the game reaches early in boot, before its first Scaleform movie exists. The patcher
+    /// points it at a stub that calls every mod's [`EARLY_EXPORT`] and then the branch's original
+    /// target. A placeholder when there is none (mods then register on their first input call).
+    pub early_dispatch: Hook,
     /// Every other site the runtime uses (placeholders included; they are skipped).
     pub sites: &'static [Site],
     pub vtable_slots: &'static [VtableSlot],
@@ -361,6 +376,12 @@ impl Build {
             }
             check(&self.input_dispatch.site)?;
         }
+        if self.early_dispatch.is_known() {
+            if self.early_dispatch.kind != HookKind::Branch || !self.early_dispatch.shape_ok() {
+                return Err(Mismatch::HookShape(self.early_dispatch.site));
+            }
+            check(&self.early_dispatch.site)?;
+        }
         for s in self.sites.iter().filter(|s| s.is_known()) {
             check(s)?;
         }
@@ -382,6 +403,9 @@ impl Build {
         if self.input_dispatch.site.name == name {
             return Some(&self.input_dispatch.site);
         }
+        if self.early_dispatch.site.name == name {
+            return Some(&self.early_dispatch.site);
+        }
         self.sites.iter().find(|s| s.name == name)
     }
 }
@@ -397,6 +421,24 @@ mod tests {
         }
         assert_eq!(IMPORTS.len(), IMPORT_COUNT);
         assert_eq!(Imp::GET_MODULE_FILE_NAME_W as usize, IMPORT_COUNT - 1);
+    }
+
+    #[test]
+    fn subtitle_record_fields_fit_and_dont_overlap() {
+        use game::subtitle as s;
+        // Each field a u32 inside the record, mode and flags distinct (BUG-16).
+        for off in [s::MODE, s::FLAGS] {
+            assert!(off + 4 <= s::REC_SIZE && off % 4 == 0);
+        }
+        assert!(s::MODE.abs_diff(s::FLAGS) >= 4);
+        // Not the "hidden" bit, which the manager tests next to it.
+        assert_eq!(s::FLAG_NO_SPEAKER & 0x400, 0);
+        assert_eq!(s::FLAG_NO_POSITION & 0x400, 0);
+        // Two distinct single bits, neither the 0x4000_0000 "speaker flags computed" bit.
+        for f in [s::FLAG_NO_SPEAKER, s::FLAG_NO_POSITION] {
+            assert!(f.is_power_of_two() && f & 0x4000_0000 == 0);
+        }
+        assert_eq!(s::FLAG_NO_SPEAKER & s::FLAG_NO_POSITION, 0);
     }
 
     #[test]
@@ -449,6 +491,7 @@ mod tests {
             size_of_image: 0x1000,
             preferred_base: 0x1_4000_0000,
             input_dispatch: hook,
+            early_dispatch: Hook::placeholder("FAKE_EARLY"),
             sites: SITES,
             vtable_slots: SLOTS,
         }

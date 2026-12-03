@@ -157,10 +157,20 @@ macro_rules! register {
         #[used]
         pub static mut VIPER_LINK: $crate::__private::rt::layout::Link = $crate::__private::rt::layout::Link::unlinked();
 
+        /// Optional relocated pointer to the shared build-resolved `GameTable` in `.viper`, filled
+        /// by `viper-patch` (0 when linked by an older patcher).
+        #[unsafe(no_mangle)]
+        #[used]
+        pub static mut VIPER_GAME_TABLE: u64 = 0;
+
         extern "C" fn __viper_dispatch() {
             let register: fn(&mut $crate::Mod) = $register;
-            // SAFETY: called only from the hook entry below, with our own link block.
-            unsafe { $crate::__private::dispatch(::core::ptr::addr_of!(VIPER_LINK), register, env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")) }
+            // SAFETY: called only from the hook entry below, with our own link block and table slot.
+            unsafe {
+                let tbl = ::core::ptr::read_volatile(::core::ptr::addr_of!(VIPER_GAME_TABLE)) as usize as *const $crate::__private::rt::layout::GameTable;
+                $crate::__private::rt::link::install_game_table(tbl);
+                $crate::__private::dispatch(::core::ptr::addr_of!(VIPER_LINK), register, env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            }
         }
 
         // The hook entry the patcher points the game at. It saves the argument registers, runs the

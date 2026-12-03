@@ -265,15 +265,81 @@ pub fn index_handlers(img: &dyn viper_layout::Image, pdata: u32, count: u32, lim
     out
 }
 
-/// The running game image: code reads inside `[CODE_START, size)`, plus the exception table.
+/// The running game image: code reads inside `[code_start, size)`, plus the exception table.
 pub struct GameImage {
     base: usize,
+    code_start: u32,
     size: u32,
     /// `(rva, entries)` of the exception table.
     pdata: (u32, u32),
 }
 
 impl GameImage {
+    /// Builds a [`GameImage`] by reading the PE headers mapped at `base` (DOS -> NT -> OptionalHeader
+    /// exception directory and executable code section bounds). Works on any x86-64 PE build.
+    ///
+    /// # Safety
+    /// `base` must point to a mapped PE image in memory.
+    pub unsafe fn from_pe_base(base: usize) -> Option<Self> {
+        if base == 0 {
+            return None;
+        }
+        let hdr = unsafe { core::slice::from_raw_parts(base as *const u8, 0x1000) };
+        if hdr.get(0..2) != Some(b"MZ") {
+            return None;
+        }
+        let nt = u32::from_le_bytes(hdr.get(0x3c..0x40)?.try_into().ok()?) as usize;
+        if nt.checked_add(24 + 240)? > hdr.len() || hdr.get(nt..nt + 4) != Some(b"PE\0\0") {
+            return None;
+        }
+        let nsec = u16::from_le_bytes(hdr.get(nt + 6..nt + 8)?.try_into().ok()?) as usize;
+        let opt_size = u16::from_le_bytes(hdr.get(nt + 20..nt + 22)?.try_into().ok()?) as usize;
+        let opt = nt + 24;
+        if u16::from_le_bytes(hdr.get(opt..opt + 2)?.try_into().ok()?) != 0x20B {
+            return None;
+        }
+        let num_dirs = u32::from_le_bytes(hdr.get(opt + 108..opt + 112)?.try_into().ok()?) as usize;
+        if num_dirs <= 3 {
+            return None;
+        }
+        let exc_off = opt + 112 + 8 * 3;
+        let pdata_rva = u32::from_le_bytes(hdr.get(exc_off..exc_off + 4)?.try_into().ok()?);
+        let pdata_size = u32::from_le_bytes(hdr.get(exc_off + 4..exc_off + 8)?.try_into().ok()?);
+        if pdata_rva == 0 || pdata_size < 12 {
+            return None;
+        }
+        let sec_table = opt + opt_size;
+        let mut code_start = u32::MAX;
+        let mut code_end = 0u32;
+        for i in 0..nsec {
+            let s = sec_table + 40 * i;
+            let Some(sh) = hdr.get(s..s + 40) else { break };
+            let flags = u32::from_le_bytes(sh[36..40].try_into().ok()?);
+            // IMAGE_SCN_MEM_EXECUTE (0x2000_0000), skip `.viper` section if present.
+            if (flags & 0x2000_0000) != 0 && &sh[0..6] != b".viper" {
+                let va = u32::from_le_bytes(sh[12..16].try_into().ok()?);
+                let vsize = u32::from_le_bytes(sh[8..12].try_into().ok()?);
+                let raw = u32::from_le_bytes(sh[16..20].try_into().ok()?);
+                let end = va.saturating_add(vsize.max(raw));
+                if va < code_start {
+                    code_start = va;
+                }
+                if end > code_end {
+                    code_end = end;
+                }
+            }
+        }
+        if code_start >= code_end {
+            return None;
+        }
+        Some(Self {
+            base,
+            code_start,
+            size: code_end,
+            pdata: (pdata_rva, pdata_size / 12),
+        })
+    }
+
     fn slice(&self, rva: u32, len: usize) -> &[u8] {
         // SAFETY: callers keep inside a mapped section of the verified image.
         unsafe { core::slice::from_raw_parts((self.base + rva as usize) as *const u8, len) }
@@ -283,7 +349,7 @@ impl GameImage {
     fn read_any(&self, rva: u32, len: usize) -> Option<&[u8]> {
         let end = (rva as usize).checked_add(len)?;
         let (p, n) = self.pdata;
-        let in_code = rva >= g::CODE_START && end <= self.size as usize;
+        let in_code = rva >= self.code_start && end <= self.size as usize;
         let in_pdata = rva >= p && end <= p as usize + 12 * n as usize;
         (self.base != 0 && (in_code || in_pdata)).then(|| self.slice(rva, len))
     }
@@ -296,29 +362,40 @@ impl viper_layout::Image for GameImage {
 }
 
 /// Every command handler in the running game, `(hash, rva)` sorted by hash (about 6800). Takes about
-/// 50 ms in the game; keep the result. Empty if the game's exception table isn't where the
-/// verified build has it.
+/// 50 ms in the game; keep the result. Reads `.pdata` and executable code bounds from [`GameTable`]
+/// or the running image's PE headers so it works across builds.
 ///
 /// # Safety
 /// Inside a patched, verified game.
 pub unsafe fn index_running_game() -> alloc::vec::Vec<(u64, u32)> {
-    let img = GameImage {
-        base: crate::link::game_base(),
-        size: g::CODE_END,
-        pdata: (g::EXCEPTION_TABLE.rva, g::EXCEPTION_TABLE_ENTRIES),
+    let base = crate::link::game_base();
+    let img = if let Some(t) = crate::link::game_table().filter(|t| t.code_start < t.code_end && t.pdata_rva != 0 && t.pdata_entries != 0) {
+        GameImage {
+            base,
+            code_start: t.code_start,
+            size: t.code_end,
+            pdata: (t.pdata_rva, t.pdata_entries),
+        }
+    } else if let Some(pe_img) = unsafe { GameImage::from_pe_base(base) } {
+        pe_img
+    } else {
+        GameImage {
+            base,
+            code_start: g::CODE_START,
+            size: g::CODE_END,
+            pdata: (g::EXCEPTION_TABLE.rva, g::EXCEPTION_TABLE_ENTRIES),
+        }
     };
     index_image(&img)
 }
 
-/// The index of an image laid out like the supported build: checks the exception table's first
-/// entries, then decodes handlers inside the code section.
-fn index_image(img: &GameImage) -> alloc::vec::Vec<(u64, u32)> {
+/// Indexes all command handlers in `img` using its exception table and executable code bounds.
+pub fn index_image(img: &GameImage) -> alloc::vec::Vec<(u64, u32)> {
     let (rva, n) = img.pdata;
-    let t = g::EXCEPTION_TABLE;
-    if img.read_any(rva, t.bytes.len()) != Some(t.bytes) {
+    if rva == 0 || n == 0 || img.code_start >= img.size {
         return alloc::vec::Vec::new();
     }
-    index_handlers(img, rva, n, g::CODE_END)
+    index_handlers(img, rva, n, img.size)
 }
 
 #[cfg(test)]
@@ -453,7 +530,7 @@ mod tests {
                 img[va..va + raw].copy_from_slice(&f[ptr..ptr + raw]);
             }
         }
-        let gi = GameImage { base: img.as_ptr() as usize, size: g::CODE_END, pdata: (g::EXCEPTION_TABLE.rva, g::EXCEPTION_TABLE_ENTRIES) };
+        let gi = unsafe { GameImage::from_pe_base(img.as_ptr() as usize) }.expect("PE headers parse");
         let idx = index_image(&gi);
         assert!(idx.len() > 6700, "{}", idx.len());
         for c in g::COMMANDS {

@@ -28,6 +28,7 @@ pub mod mods;
 pub mod owner;
 pub mod pe;
 pub mod prompt;
+pub mod resolve;
 pub mod signed;
 pub mod store;
 pub mod update;
@@ -36,8 +37,8 @@ use std::collections::BTreeSet;
 
 use pe::{align_up, dir, fail, hex, put_u16, put_u32, put_u64, u32_at, u64_at, Error, Pe, Result};
 use viper_layout::{
-    link_offsets as lo, Build, HookKind, Image, Mismatch, ABI_VERSION, CONFIG_SIZE, HOOK_EXPORT, IMPORTS, LINK_EXPORT, LINK_MAGIC,
-    SECTION_NAME,
+    link_offsets as lo, Build, GameTable, HookKind, Image, Mismatch, ABI_VERSION, CONFIG_SIZE, EARLY_EXPORT, GAME_TABLE_EXPORT, HOOK_EXPORT,
+    IMPORTS, LINK_EXPORT, LINK_MAGIC, SECTION_NAME,
 };
 use viper_rt::config::{Config, Settings, SECTION_KEYS};
 use viper_rt::keys::parse_binding;
@@ -77,11 +78,28 @@ pub struct Report {
     pub hook_resume: u32,
     /// For a prologue hook: the trampoline.
     pub trampoline: Option<Trampoline>,
+    /// The early registration stub, when the build has an early site and a mod exports
+    /// `viper_early_init`.
+    pub early: Option<Early>,
+    /// RVA of the shared build-resolved [`GameTable`] placed in `.viper`.
+    pub game_table_rva: u32,
     pub relocs_added: usize,
     pub unwind_entries_added: usize,
     pub handlers_stripped: usize,
     /// `(dll, function, IAT slot RVA)` for each borrowed import.
     pub imports: Vec<(String, String, u32)>,
+}
+
+/// The stub at [`Build::early_dispatch`]: it calls each mod's `viper_early_init` (the register-only
+/// entry), then the branch's original target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Early {
+    pub site: u32,
+    pub stub: u32,
+    /// The branch's original target, where the stub continues.
+    pub resume: u32,
+    /// How many mods it registers.
+    pub mods: usize,
 }
 
 /// The relocated instructions of a prologue hook, followed by a `jmp rel32` back into the function.
@@ -201,6 +219,10 @@ struct ModImage {
     relocs: Vec<(u32, u16)>,
     link_rva: u32,
     hook_rva: u32,
+    /// `viper_early_init`, when the mod has it (mods built before it existed don't).
+    early_rva: Option<u32>,
+    /// `VIPER_GAME_TABLE`, when the mod has it (mods built before it existed don't).
+    game_table_rva: Option<u32>,
     pdata: (u32, u32),
 }
 
@@ -228,6 +250,8 @@ fn load_mod(dll: &[u8]) -> Result<ModImage> {
     };
     let link_rva = export(LINK_EXPORT)?;
     let hook_rva = export(HOOK_EXPORT)?;
+    let early_rva = export(EARLY_EXPORT).ok();
+    let game_table_rva = export(GAME_TABLE_EXPORT).ok();
     let image = pe.map(dll)?;
     if u64_at(&image, link_rva as usize + lo::MAGIC)? != LINK_MAGIC {
         return fail("mod: its link block has the wrong magic");
@@ -246,6 +270,8 @@ fn load_mod(dll: &[u8]) -> Result<ModImage> {
         relocs,
         link_rva,
         hook_rva,
+        early_rva,
+        game_table_rva,
         pdata,
     })
 }
@@ -324,12 +350,6 @@ pub const MAX_MODS: usize = 64;
 /// runs the first mod's hook entry; each mod continues into the next one's, and the last into the
 /// game code, so every mod sees every call.
 pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(Vec<u8>, Report)> {
-    if mods.is_empty() {
-        return fail("no mod to link");
-    }
-    if mods.len() > MAX_MODS {
-        return fail(format!("{} mods; at most {MAX_MODS} can be linked", mods.len()));
-    }
     let pe = check_game(exe, build)?;
     if !build.input_dispatch.is_known() {
         return fail(format!(
@@ -337,7 +357,76 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
             build.name, build.input_dispatch.site.name
         ));
     }
-    let imports = resolve_imports(&pe, exe)?;
+    let mut table = if build.timestamp == viper_layout::game::TIMESTAMP && build.size_of_image == viper_layout::game::SIZE_OF_IMAGE {
+        GameTable::for_supported()
+    } else {
+        let mut t = GameTable::empty();
+        t.timestamp = pe.timestamp;
+        t.size_of_image = pe.size_of_image;
+        if let Ok((cs, ce)) = resolve::code_bounds(&pe) {
+            t.code_start = cs;
+            t.code_end = ce;
+        }
+        if let Ok((pr, pn)) = resolve::pdata_bounds(&pe, exe) {
+            t.pdata_rva = pr;
+            t.pdata_entries = pn;
+        }
+        t.capabilities = viper_layout::subsystem::CORE;
+        t
+    };
+    if let Ok(opt) = resolve::resolve_optional_imports(&pe, exe) {
+        for (dst, src) in table.optional_imports.iter_mut().zip(opt) {
+            if *dst == 0 {
+                *dst = src;
+            }
+        }
+    }
+    let input_dispatch = resolve::ResolvedHook {
+        rva: build.input_dispatch.site.rva,
+        kind: build.input_dispatch.kind,
+    };
+    let early_dispatch = build.early_dispatch.is_known().then_some(resolve::ResolvedHook {
+        rva: build.early_dispatch.site.rva,
+        kind: build.early_dispatch.kind,
+    });
+    patch_mods_resolved(exe, &pe, mods, input_dispatch, early_dispatch, &table)
+}
+
+/// Build-generic patcher entry point: resolves `exe` via known-build fast path, optional external
+/// [`resolve::BuildProfile`], or dynamic pattern/PE inference, embeds the resolved [`GameTable`],
+/// and links `mods`.
+pub fn patch_mods_generic(
+    exe: &[u8],
+    mods: &[ModInput<'_>],
+    known_build: Option<&Build>,
+    profile: Option<&resolve::BuildProfile>,
+) -> Result<(Vec<u8>, Report, resolve::ResolvedBuild)> {
+    let (pe, resolved) = resolve::resolve_build(exe, known_build, profile)?;
+    if pe.dir(exe, dir::SECURITY)?.0 != 0 {
+        return fail("the executable carries a signature block; this build is expected without one");
+    }
+    let Some(input_dispatch) = resolved.input_dispatch else {
+        return fail("could not infer the input dispatch hook for this game build");
+    };
+    let (out, report) = patch_mods_resolved(exe, &pe, mods, input_dispatch, resolved.early_dispatch, &resolved.table)?;
+    Ok((out, report, resolved))
+}
+
+fn patch_mods_resolved(
+    exe: &[u8],
+    pe: &Pe,
+    mods: &[ModInput<'_>],
+    input_dispatch: resolve::ResolvedHook,
+    early_dispatch: Option<resolve::ResolvedHook>,
+    table: &GameTable,
+) -> Result<(Vec<u8>, Report)> {
+    if mods.is_empty() {
+        return fail("no mod to link");
+    }
+    if mods.len() > MAX_MODS {
+        return fail(format!("{} mods; at most {MAX_MODS} can be linked", mods.len()));
+    }
+    let imports = resolve_imports(pe, exe)?;
     let mut loaded = Vec::with_capacity(mods.len());
     for input in mods {
         let named = |e: Error| {
@@ -369,7 +458,7 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
         .max()
         .unwrap_or(0);
     let s_rva = align_up(pe.size_of_image.max(last_end), pe.section_alignment);
-    let base = build.preferred_base;
+    let base = pe.image_base;
     let mut new_relocs: Vec<u32> = Vec::new();
 
     // Each mod at its own page-aligned offset in the section, in order.
@@ -385,12 +474,11 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
     // The hook. A branch: its original target becomes the resume address. A prologue: the
     // relocated instructions go into a trampoline right after the mod images, which becomes the
     // resume address.
-    let hook = build.input_dispatch;
-    let site = hook.site.rva;
+    let site = input_dispatch.rva;
     let site_off = pe.offset(site)?;
     let entry = entries[0];
     let tramp_off = end.next_multiple_of(16);
-    let (resume, trampoline) = match hook.kind {
+    let (resume, trampoline) = match input_dispatch.kind {
         HookKind::Branch => {
             let rel = i32::from_le_bytes(exe[site_off + 1..site_off + 5].try_into().unwrap());
             ((site as i64 + 5 + rel as i64) as u32, None)
@@ -398,17 +486,51 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
         HookKind::Prologue { len } => {
             let len = len as usize;
             let tramp_rva = s_rva + tramp_off as u32;
-            let mut t = exe[site_off..site_off + len].to_vec();
-            let back = (site as i64 + len as i64) - (tramp_rva as i64 + len as i64 + 5);
-            t.push(0xE9);
-            t.extend_from_slice(
-                &i32::try_from(back)
-                    .map_err(|_| Error("the trampoline is out of rel32 range".into()))?
-                    .to_le_bytes(),
-            );
+            let t = resolve::build_trampoline(&exe[site_off..], site, len, tramp_rva)?;
             (tramp_rva, Some(t))
         }
     };
+
+    // The early stub, after the trampoline: saves the argument registers, calls each mod's
+    // register-only entry, restores them and jumps to the branch's original target.
+    let early_mods: Vec<u32> = loaded
+        .iter()
+        .zip(&offsets)
+        .filter_map(|(m, &o)| m.early_rva.map(|r| s_rva + o as u32 + r))
+        .collect();
+    let tramp_end = tramp_off + trampoline.as_ref().map_or(0, |t| t.len());
+    let early = if let Some(ed) = early_dispatch.filter(|_| !early_mods.is_empty()) {
+        let e_site = ed.rva;
+        let e_off = pe.offset(e_site)?;
+        let rel = i32::from_le_bytes(exe[e_off + 1..e_off + 5].try_into().unwrap());
+        let e_resume = (e_site as i64 + 5 + rel as i64) as u32;
+        let stub_off = tramp_end.next_multiple_of(16);
+        let stub_rva = s_rva + stub_off as u32;
+        let code = early_stub(stub_rva, &early_mods, e_resume)?;
+        let unwind_off = (stub_off + code.len()).next_multiple_of(4);
+        Some((
+            Early {
+                site: e_site,
+                stub: stub_rva,
+                resume: e_resume,
+                mods: early_mods.len(),
+            },
+            stub_off,
+            code,
+            unwind_off,
+        ))
+    } else {
+        None
+    };
+
+    // Shared GameTable right after the early stub (or trampoline).
+    let after_early = match &early {
+        Some((_, _, _, unwind_off)) => unwind_off + EARLY_STUB_UNWIND.len(),
+        None => tramp_end,
+    };
+    let game_table_off = after_early.next_multiple_of(8);
+    let game_table_rva = s_rva + game_table_off as u32;
+    let game_table_bytes = resolve::game_table_to_bytes(table);
 
     let (g_pdata_rva, g_pdata_size) = pe.dir(exe, dir::EXCEPTION)?;
     let mut pdata = if g_pdata_size > 0 {
@@ -456,6 +578,12 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
         cfg.fill(0);
         cfg[..config.len()].copy_from_slice(config.as_bytes());
 
+        // Populate optional `VIPER_GAME_TABLE` pointer slot if exported by this mod.
+        if let Some(gt_slot) = m.game_table_rva {
+            put_u64(&mut m.image, gt_slot as usize, base + game_table_rva as u64);
+            new_relocs.push(m_rva + gt_slot);
+        }
+
         // Exception table: the game's entries, then each mod's (all at higher RVAs, and the mods
         // in ascending order, so still sorted).
         let mut functions = Vec::new();
@@ -481,7 +609,7 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
     // the mod images, so its entry keeps the table sorted.
     let mut tramp_unwind = false;
     if let Some(t) = &trampoline {
-        if let Some(u) = function_unwind(&pe, exe, g_pdata_rva, g_pdata_size, site)? {
+        if let Some(u) = function_unwind(pe, exe, g_pdata_rva, g_pdata_size, site)? {
             let prolog = pe.bytes(exe, u + 1, 1)?[0] as usize;
             if prolog <= t.len() - 5 {
                 for v in [resume, resume + t.len() as u32, u] {
@@ -491,9 +619,14 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
             }
         }
     }
+    if let Some((e, _, code, unwind_off)) = &early {
+        for v in [e.stub, e.stub + code.len() as u32, s_rva + *unwind_off as u32] {
+            pdata.extend_from_slice(&v.to_le_bytes());
+        }
+    }
 
-    // Section contents: mod image | trampoline | exception table | relocation table.
-    let mut sec = Vec::with_capacity(tramp_off + 0x1000);
+    // Section contents: mod image | trampoline | early stub | game table | exception table | relocation table.
+    let mut sec = Vec::with_capacity(game_table_off + game_table_bytes.len() + 0x1000);
     for (m, &o) in loaded.iter().zip(&offsets) {
         sec.resize(o, 0);
         sec.extend_from_slice(&m.image);
@@ -502,6 +635,14 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
     if let Some(t) = &trampoline {
         sec.extend_from_slice(t);
     }
+    if let Some((_, stub_off, code, unwind_off)) = &early {
+        sec.resize(*stub_off, 0);
+        sec.extend_from_slice(code);
+        sec.resize(*unwind_off, 0);
+        sec.extend_from_slice(&EARLY_STUB_UNWIND);
+    }
+    sec.resize(game_table_off, 0);
+    sec.extend_from_slice(&game_table_bytes);
     sec.resize(sec.len().next_multiple_of(16), 0);
     let pdata_off = sec.len() as u32;
     sec.extend_from_slice(&pdata);
@@ -564,11 +705,16 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
     // becomes `jmp rel32` with the rest of the relocated bytes filled with `int3` (never reached:
     // the trampoline jumps back past them).
     let rel = i32::try_from(entry as i64 - (site as i64 + 5)).map_err(|_| Error("the hook entry is out of rel32 range".into()))?;
-    if let HookKind::Prologue { len } = hook.kind {
+    if let HookKind::Prologue { len } = input_dispatch.kind {
         out[site_off] = 0xE9;
         out[site_off + 5..site_off + len as usize].fill(0xCC);
     }
     out[site_off + 1..site_off + 5].copy_from_slice(&rel.to_le_bytes());
+    if let Some((e, ..)) = &early {
+        let at = pe.offset(e.site)?;
+        let rel = i32::try_from(e.stub as i64 - (e.site as i64 + 5)).map_err(|_| Error("the early stub is out of rel32 range".into()))?;
+        out[at + 1..at + 5].copy_from_slice(&rel.to_le_bytes());
+    }
 
     let ck = pe.opt + 64;
     let sum = pe::checksum(&out, ck);
@@ -598,13 +744,58 @@ pub fn patch_mods(exe: &[u8], mods: &[ModInput<'_>], build: &Build) -> Result<(V
             relocated: (t.len() - 5) as u8,
             unwind: tramp_unwind,
         }),
+        early: early.as_ref().map(|(e, ..)| *e),
+        game_table_rva,
         relocs_added: new_relocs.len(),
-        unwind_entries_added: unwind_added + tramp_unwind as usize,
+        unwind_entries_added: unwind_added + tramp_unwind as usize + early.is_some() as usize,
         handlers_stripped: stripped,
         imports,
     };
     verify(&out, &report)?;
     Ok((out, report))
+}
+
+/// The early stub's code around its calls: `push rcx; push rdx; push r8; push r9; sub rsp, 0x68`,
+/// xmm0-3 saved at `[rsp+0x20..0x60]` (the shadow space stays free for the callees, and rsp is
+/// 16-aligned at each call), then after the calls the same in reverse and `jmp rel32`.
+const EARLY_STUB_HEAD: [u8; 34] = [
+    0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x48, 0x83, 0xEC, 0x68, //
+    0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20, 0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x30, //
+    0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x40, 0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x50,
+];
+const EARLY_STUB_TAIL: [u8; 34] = [
+    0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20, 0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x30, //
+    0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x40, 0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x50, //
+    0x48, 0x83, 0xC4, 0x68, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59,
+];
+/// Bytes of the stub besides its `call rel32`s (the final `jmp rel32` included).
+const EARLY_STUB_FIXED: usize = EARLY_STUB_HEAD.len() + EARLY_STUB_TAIL.len() + 5;
+/// UNWIND_INFO for the stub: version 1, a 10-byte prologue, codes (latest first) for
+/// `sub rsp, 0x68` at 10, `push r9` at 6, `push r8` at 4, `push rdx` at 2, `push rcx` at 1, and a
+/// padding slot.
+const EARLY_STUB_UNWIND: [u8; 16] = [
+    0x01, 10, 5, 0, //
+    10, 0x02 | (12 << 4), 6, 9 << 4, 4, 8 << 4, 2, 2 << 4, 1, 1 << 4, 0, 0,
+];
+
+/// The early stub at `stub_rva`: calls each of `calls` (RVAs), then jumps to `resume`.
+fn early_stub(stub_rva: u32, calls: &[u32], resume: u32) -> Result<Vec<u8>> {
+    let rel = |from_end: u32, to: u32| {
+        i32::try_from(to as i64 - from_end as i64)
+            .map(i32::to_le_bytes)
+            .map_err(|_| Error("the early stub is out of rel32 range".into()))
+    };
+    let mut c = EARLY_STUB_HEAD.to_vec();
+    for &to in calls {
+        let end = stub_rva + c.len() as u32 + 5;
+        c.push(0xE8);
+        c.extend_from_slice(&rel(end, to)?);
+    }
+    c.extend_from_slice(&EARLY_STUB_TAIL);
+    let end = stub_rva + c.len() as u32 + 5;
+    c.push(0xE9);
+    c.extend_from_slice(&rel(end, resume)?);
+    Ok(c)
 }
 
 /// Re-reads a patched image and checks what [`patch`] promised.
@@ -628,6 +819,19 @@ pub fn verify(out: &[u8], r: &Report) -> Result<()> {
         let back = (t.rva as i64 + t.relocated as i64 + 5 + i32::from_le_bytes(j[1..5].try_into().unwrap()) as i64) as u32;
         if j[0] != 0xE9 || back != r.hook_site + t.relocated as u32 || r.hook_resume != t.rva {
             return fail("output: the trampoline does not lead back into the hooked function");
+        }
+    }
+    if let Some(e) = r.early {
+        let site = pe.bytes(out, e.site, 5)?;
+        let rel = i32::from_le_bytes(site[1..5].try_into().unwrap());
+        if !matches!(site[0], 0xE8 | 0xE9) || (e.site as i64 + 5 + rel as i64) as u32 != e.stub {
+            return fail("output: the early site does not reach the early stub");
+        }
+        let code = pe.bytes(out, e.stub, EARLY_STUB_FIXED + 5 * e.mods)?;
+        let at = EARLY_STUB_FIXED - 5 + 5 * e.mods;
+        let back = (e.stub as i64 + at as i64 + 5 + i32::from_le_bytes(code[at + 1..at + 5].try_into().unwrap()) as i64) as u32;
+        if code[at] != 0xE9 || back != e.resume {
+            return fail("output: the early stub does not continue into the game");
         }
     }
     let relocs = pe.relocs(out)?;

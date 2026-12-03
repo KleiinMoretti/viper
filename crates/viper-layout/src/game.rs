@@ -37,6 +37,20 @@ site!(
     /// actions only on the thread it first saw (see `viper::runtime`).
     CHEAT_PROCESS_PAD_INPUT, 0x01BA_E8B0, [0x56 0x57 0x53 0x48 0x83 0xec 0x30 0x8b 0x35 0x93 0x56 0xe0 0x08 0xb1 0x01 0x83 0xce 0x08 0xe8 0x49 0xea 0x40 0x03]);
 
+site!(
+    /// In `ScaleformStore_CreateStreamedMovie` (the store's loader for a streamed movie, formatted as
+    /// `memory:$<ptr>,<len>,0:str:%05d(%d)`): `call GFxLoaderImpl_CreateMovieByUrl`
+    /// ([`GFX_CREATE_MOVIE`]). Every streamed UI movie is created here, the first during boot,
+    /// long before the cheat-input handler first runs.
+    STREAMED_MOVIE_CREATE_CALL, 0x0403_3C89, [0xe8 0xa2 0x60 0xa6 0x01 0x48 0x89 0xf1 0x48 0x89 0xc2 0x48 0x83 0xc1 0x08 0xe8]);
+
+/// Where the patcher registers mods early (see [`crate::EARLY_EXPORT`]): before the first UI movie,
+/// so a mod that changes how the UI loads (the K&M keycap icons) is in before any movie loads.
+pub const EARLY_DISPATCH: Hook = Hook {
+    site: STREAMED_MOVIE_CREATE_CALL,
+    kind: HookKind::Branch,
+};
+
 /// The hook the patcher installs.
 pub const INPUT_DISPATCH: Hook = Hook {
     site: CHEAT_PROCESS_PAD_INPUT,
@@ -119,6 +133,11 @@ pub mod scaleform_store {
     pub const ENTRY_MOVIE_DEF: usize = 8;
     /// Slot index bits of a slot id.
     pub const SLOT_INDEX_MASK: u32 = 0x3F_FFFF;
+    /// `u32` head of the slot pool's free list ([`FREE_HEAD_EMPTY`] when every slot is taken; the
+    /// slot add then stops the game with a breakpoint). The pool has about a hundred slots and the
+    /// game itself keeps most of them.
+    pub const FREE_HEAD: usize = 0x58;
+    pub const FREE_HEAD_EMPTY: u32 = 0xFFFF_FFFE;
     /// A movie reference's request word with these bits set reads as "loaded" without streaming.
     pub const REQUEST_LOADED: u32 = 0x5000_0000;
 }
@@ -435,9 +454,10 @@ pub mod archetype_map {
     /// Buckets start here, [`BUCKET_SIZE`] bytes each (bucket = `hash % BUCKETS`).
     pub const FIRST: usize = 0x08;
     pub const BUCKET_SIZE: usize = 0x58;
-    /// In a bucket: `u32` key count and the `u64` model hash array.
+    /// In a bucket: `u32` key count, the `u64` model hash array, and the parallel `u32` model id array.
     pub const KEY_COUNT: usize = 0x04;
     pub const KEYS: usize = 0x08;
+    pub const VALUES: usize = 0x18;
 }
 site!(
     /// `bool HasModelLoaded(u32 modelId)`.
@@ -626,6 +646,13 @@ site!(
     /// has processed the new entity.
     WORLD_REGISTER_NEW_ENTITY, 0x00A7_E7E0, [0x56 0x57 0x53 0x48 0x83 0xec 0x20 0x4c 0x89 0xc3 0x48 0x89 0xd7 0x48 0x89 0xce]);
 site!(
+    /// `void Vehicle_PostCreateFinalize(CVehicle*, VehicleCreateParams*)`: what the vehicle spawn
+    /// manager (`0x140DCD860`) runs once the world entity manager has finished registering a newly
+    /// created vehicle: clears fade/visibility flags, adds the vehicle to the render scene
+    /// (`0x14310A6B0`), registers it with the world/physics queues, and removes it from the
+    /// world manager's pending-creation set.
+    VEHICLE_POST_CREATE, 0x00EE_2BF0, [0x41 0x56 0x56 0x57 0x55 0x53 0x48 0x81 0xec 0x00 0x01 0x00 0x00 0x48 0x89 0xd7 0x48 0x89 0xce 0xe8 0xf8 0x3a 0x60 0x01]);
+site!(
     /// `mov rcx, [rip+X]`: X ([`WORLD_ENTITY_MANAGER`]) is the world entity manager.
     WORLD_MANAGER_READ, 0x00C2_FA70, [0x48 0x8b 0x0d 0xb9 0xb2 0xd7 0x08]);
 pub const WORLD_ENTITY_MANAGER: u32 = 0x099A_AD30;
@@ -738,6 +765,30 @@ site!(
 site!(
     /// `void SetPedInVehicle(PedVehicleComponent*, CVehicle*, int seat, int flags, float)`.
     SET_PED_IN_VEHICLE, 0x0162_8870, [0x41 0x57 0x41 0x56 0x41 0x55 0x41 0x54 0x56 0x57 0x55 0x53 0x48 0x81 0xec 0x68 0x03 0x00 0x00]);
+site!(
+    /// `VehicleSeatComponent* (u32 entityId)`: null until the world entity manager has finished
+    /// setting up a newly created vehicle.
+    VEHICLE_SEAT_COMPONENT, 0x04EB_3780, [0xb8 0x11 0x05 0x00 0x00 0x48 0x8d 0x15 0x24 0xbc 0xd0 0x05 0xc4 0xe2 0x78 0xf7 0xc1 0x4c 0x69 0xc0 0x38 0x02 0x00 0x00]);
+site!(
+    /// `bool CanPedSitInVehicleSeat(CPed*, CVehicle*, u32 seat)`: pure check run at the top of
+    /// [`SET_PED_IN_VEHICLE`].
+    PED_CAN_SEAT_IN_VEHICLE, 0x014E_2040, [0x41 0x57 0x41 0x56 0x41 0x54 0x56 0x57 0x53 0x48 0x83 0xec 0x78 0x48 0x89 0xcb 0x8b 0x8a 0x9c 0x00 0x00 0x00 0x44 0x89]);
+site!(
+    /// `VehicleComp0D* (u32 entityId)`: +[`VEHICLE_COMP_0D_FLAGS`] bit [`VEHICLE_COMP_0D_NO_SEAT`]
+    /// blocks [`SET_PED_IN_VEHICLE`].
+    VEHICLE_COMP_0D, 0x04DB_6340, [0x89 0xc8 0x25 0x00 0x00 0x3e 0x00 0x3d 0x00 0x00 0x04 0x00 0x75 0x3a 0x81 0xe1 0xff 0xff 0x01 0x00 0x0f 0xaf 0x0d 0x89]);
+pub const VEHICLE_COMP_0D_FLAGS: usize = 0x6A0;
+pub const VEHICLE_COMP_0D_NO_SEAT: u8 = 4;
+site!(
+    /// `PedMountComponent* (u32 entityId)`: when non-null, [`SET_PED_IN_VEHICLE`] uses
+    /// [`VEHICLE_MOUNT_HAS_SEAT`] instead of [`PED_CAN_SEAT_IN_VEHICLE`].
+    PED_MOUNT_COMPONENT, 0x051D_B530, [0x48 0x83 0xec 0x28 0xe8 0x67 0x1b 0xe4 0xff 0x48 0x85 0xc0 0x75 0x07 0x31 0xc0 0x48 0x83 0xc4 0x28 0xc3 0x8b 0x90 0x64]);
+site!(
+    /// `bool VehicleMountHasSeat(CVehicle*, u32 seat)`.
+    VEHICLE_MOUNT_HAS_SEAT, 0x050E_1860, [0x56 0x48 0x83 0xec 0x20 0x89 0xd6 0xe8 0x44 0x4a 0xcd 0xff 0x48 0x85 0xc0 0x74 0x16 0x85 0xf6 0x78 0x12 0x0f 0xb6 0x80]);
+/// In [`PED_COMPONENT_71`]: pending seat transition (`u32::MAX` when none; any other value blocks
+/// [`SET_PED_IN_VEHICLE`]).
+pub const PED_VEHCOMP_PENDING_SEAT: usize = 0x910;
 /// Seat 0 is the driver.
 pub const SEAT_DRIVER: u32 = 0;
 /// Flags for an immediate placement (what the create-inside-vehicle path passes).
@@ -936,8 +987,8 @@ site!(
     UI_SHOW_TEXT, 0x0225_CA60, [0x56 0x57 0x48 0x83 0xec 0x28 0x48 0x89 0xcf 0x48 0x89 0xd1 0x48 0x89 0xd6 0xe8 0x2c 0xd5 0x81 0x03 0x89 0xc0 0x48 0x89]);
 
 site!(
-    /// `void UiMsgQueue_ShowTextTimed(queue, float ms (xmm1), const char* utf8)`: like
-    /// [`UI_SHOW_TEXT`], shown for `ms` milliseconds. The text is copied.
+    /// `void UiMsgQueue_ShowTextTimed(queue, float seconds (xmm1), const char* utf8)`: like
+    /// [`UI_SHOW_TEXT`], shown for that many seconds (checked in game). The text is copied.
     UI_SHOW_TEXT_TIMED, 0x0225_CAA0, [0x41 0x56 0x56 0x57 0x53 0x48 0x81 0xec 0xa8 0x00 0x00 0x00 0xc5 0xf8 0x29 0xb4 0x24 0x90 0x00 0x00 0x00 0x48 0x8d 0x5c]);
 
 site!(
@@ -1000,10 +1051,33 @@ site!(
     SUBTITLE_REMOVE, 0x0116_F130, [0x8b 0x41 0x6c 0x44 0x8b 0x49 0x68 0x44 0x39 0xc8 0x74 0x1c 0x44 0x8d 0x50 0x01 0xf0 0x44 0x0f 0xb1 0x51 0x6c 0x75 0xef]);
 pub mod subtitle {
     pub const REC_SIZE: usize = 96;
+    /// `u32` display mode. The manager keeps each record behind a 16-byte header and draws an
+    /// entry only if its mode (record +0x3C) is 1, or the two speaker entity handles (record
+    /// +0x2C, +0x30; [`super::SUBTITLE_REC_INIT`] leaves both null, 0x1FFFF) name live entities.
+    /// The game's dialogue sets 2 and has speakers; a line with no speaker needs 1 (the init
+    /// value 0 and 2 are queued but never drawn; BUG-16, 2026-11-30).
+    pub const MODE: usize = 0x3C;
+    pub const MODE_SHOWN: u32 = 1;
     /// The kind the game's own scripted lines use.
     pub const KIND: i32 = 7;
-    /// The style value the game's dialogue passes.
-    pub const STYLE: u32 = 0xB5EE_A924;
+    /// The style value the game's scripted-line callers pass. Its spoken (ambient) dialogue
+    /// lines carry `0x5F09_CD25` and kind 1 instead; neither made a mod line draw (BUG-16).
+    pub const STYLE: u32 = 0xB5EE_7624;
+    /// `u32` flags (the init leaves 0). 512 lets a line through the manager's update without
+    /// speakers: with the game's Subtitles option "On" its candidate filter keeps only lines with
+    /// live speaker entities or this bit, and with the other settings it skips the line's start
+    /// delay. The game's own dialogue lines carry 0x4000_1084 (0x400 once shown). Necessary but
+    /// not sufficient on its own: see [`FLAG_NO_POSITION`].
+    pub const FLAGS: usize = 0x4C;
+    pub const FLAG_NO_SPEAKER: u32 = 0x200;
+    /// `u32` flag 0x4000: a line with no position (the game's dialogue sets it, with a zero
+    /// position, for lines its audio marks as non-positional). With the Subtitles option "On"
+    /// the manager gives every line an audibility (record `+0x44`, float): 1.0 for a line with
+    /// this bit, else `clamp((35^2 - d^2) / 35^2, 0, 1)` with `d` the camera's distance to the
+    /// speaker or, with no speaker, to the record's position (`+0x00`, zero = the world origin).
+    /// Only lines above 0.01 get a display handle, so a mod line without this bit is never
+    /// drawn away from the origin (BUG-16, 2026-11-30).
+    pub const FLAG_NO_POSITION: u32 = 0x4000;
 }
 
 // --- Map blips -----------------------------------------------------------------------------------------
@@ -1148,6 +1222,173 @@ site!(
     /// `ShaderParams* Entity_GetShaderParams(drawable)`; the drawable is `*(entity + ENTITY_DRAWABLE)`.
     ENTITY_SHADER_PARAMS, 0x04F5_6F90, [0x48 0x83 0xc1 0x18 0xba 0x15 0x00 0x00 0x00 0xe9 0x32 0x96 0x11 0x00]);
 pub const ENTITY_DRAWABLE: usize = 0x28;
+
+// --- Native RAGE9 Skeleton, Drawables, Meshlets & Shader Textures -----------------------------------
+
+site!(
+    /// `crSkeleton* CPed::GetSkeleton(CEntity*)` (`CPed::vtable[+0xA8]`).
+    CPED_GET_SKELETON, 0x04E2_58A0, [0x56 0x48 0x83 0xec 0x20 0x48 0x89 0xce 0xe8 0x43 0x00 0x00 0x00 0x48 0x85 0xc0]);
+site!(
+    /// `bool crSkeleton::ConvertBoneIdToIndex(crSkeleton*, u32 boneId, i32* outIdx)`.
+    SKEL_CONVERT_BONE_ID_TO_IDX, 0x0007_46E0, [0x41 0x57 0x41 0x56 0x41 0x55 0x41 0x54 0x56 0x57 0x55 0x53 0x48 0x83 0xec 0x38]);
+site!(
+    /// `u8 grcEffect::LookupVar(grcEffect*, u32 hash, u8 varType)` (1-based index, 0 = not found).
+    GRC_EFFECT_LOOKUP_VAR, 0x04F2_9860, [0x56 0x57 0x53 0x48 0x83 0xec 0x20 0x44 0x89 0xc3 0x89 0xd6 0x48 0x89 0xcf 0xe8]);
+site!(
+    /// `grcTextureView* grcInstanceData::GetTextureView(u64* data, u16 slot)`.
+    GRC_INSTANCE_GET_TEXTURE_VIEW, 0x04EE_12A0, [0x48 0x8b 0x04 0xd1 0x48 0x85 0xc0 0x79 0x3c 0x48 0xb9 0xff 0xff 0xff 0xff 0xff]);
+site!(
+    /// `void grmShader::SetTextureBySlot(grmShader*, u16 slot, u8 varType, grcTextureView* view, usize streamingRef)`.
+    GRM_SHADER_SET_TEXTURE_BY_SLOT, 0x04F6_6840, [0x41 0x56 0x56 0x57 0x53 0x48 0x83 0xec 0x28 0x45 0x84 0xc0 0x0f 0x85 0x86 0x00]);
+site!(
+    /// `void grmShaderGroup::SetTextureByHash(grmShaderGroup*, u32 varHash, grcTexture* tex)`.
+    GRM_SHADER_GROUP_SET_TEXTURE_BY_HASH, 0x0029_3E90, [0x41 0x57 0x41 0x56 0x41 0x54 0x56 0x57 0x55 0x53 0x48 0x83 0xec 0x30 0x0f 0xb7]);
+site!(
+    /// `void StreamingTexRef_AddRef(usize refPtr, u32 flag /* 0x20 */)`.
+    STREAMING_TEX_REF_ADDREF, 0x000E_9BE0, [0x41 0x57 0x41 0x56 0x41 0x54 0x56 0x57 0x53 0x48 0x83 0xec 0x28 0x48 0x89 0xcb]);
+site!(
+    /// `void StreamingTexRef_ReleaseRef(usize refPtr, u32 flag /* 0x20 */)`.
+    STREAMING_TEX_REF_RELEASE, 0x0010_8700, [0x56 0x57 0x53 0x48 0x83 0xec 0x20 0x48 0x89 0xcf 0x48 0x8d 0x0d 0x2f 0x51 0xb3]);
+site!(
+    /// `sgaBuffer* sgaBuffer::Create(u32 elemCount, u32 elemStride, u32 memType, const SgaBufferInitData* init, u32 flags, u8 a6, u8 fmt1, u8 fmt2, const char* name)`.
+    SGA_BUFFER_CREATE, 0x006E_BAA0, [0x41 0x57 0x41 0x56 0x41 0x55 0x41 0x54 0x56 0x57 0x55 0x53 0x48 0x83 0xec 0x58]);
+
+/// Native RAGE9 ped drawable, geometry, meshlet, shader, and skeleton offsets.
+pub mod native_mesh {
+    // CPedDrawHandler (`*(ped + ENTITY_DRAWABLE)`)
+    pub const DH_DRAWABLE: usize = 0x08;
+    pub const DH_RENDER_DATA_MAIN: usize = 0x150;
+    pub const DH_RENDER_DATA_RENDER: usize = 0x158;
+    // CPedRenderData (`*(dh + 0x158)` / `*(dh + 0x150)`)
+    pub const RD_META_ARRAY: usize = 0x10;
+    pub const RD_COMP_COUNT: usize = 0x1C;
+    /// Per-component records (`0x110` bytes each, see `ped_outfit::RDREC_*`).
+    pub const RD_COMP_RECORDS: usize = 0x20;
+    pub const RD_COMP_ENTRIES: usize = 0x48;
+    pub const RD_LOW_LOD_COUNT: usize = 0x170;
+    pub const RD_HIDDEN_MASK: usize = 0x38C;
+    // CompDrawEntry (`*(rd + 0x48) + i * 0x60`)
+    pub const COMP_ENTRY_STRIDE: usize = 0x60;
+    pub const COMP_DRW_LOW: usize = 0x00;
+    pub const COMP_SG_LOW: usize = 0x08;
+    pub const COMP_DRW_MID: usize = 0x18;
+    pub const COMP_SG_MID: usize = 0x20;
+    pub const COMP_DRW_HD: usize = 0x30;
+    pub const COMP_SG_HD: usize = 0x38;
+    pub const COMP_FLAGS: usize = 0x4B;
+    // crSkeleton (`CPED_GET_SKELETON`)
+    pub const SKEL_BUFFER: usize = 0x00;
+    pub const SKEL_PARENT_MTX: usize = 0x08;
+    pub const SKEL_NUM_SUB_SKELS: usize = 0x14;
+    pub const SKEL_DATA_ARRAY: usize = 0x18;
+    pub const SKEL_PRIMARY_BONES: usize = 0x1D0;
+    pub const SKEL_TOTAL_BONES: usize = 0x1D4;
+    pub const SKEL_ACTIVE_BONES: usize = 0x1D8;
+    pub const TRANSFORM_V_SIZE: usize = 0x30;
+    // crSkeletonData
+    pub const SKEL_DATA_BONES: usize = 0x28;
+    pub const SKEL_DATA_INV_JOINTS: usize = 0x30;
+    pub const SKEL_DATA_PARENTS: usize = 0x40;
+    pub const SKEL_DATA_NUM_BONES: usize = 0x6C;
+    pub const BONE_DATA_STRIDE: usize = 0x50;
+    pub const BONE_DATA_ID_OFF: usize = 0x1C;
+    // rmcDrawable
+    pub const DRAWABLE_SHADER_GROUP: usize = 0x10;
+    pub const DRAWABLE_LODS: usize = 0x50;
+    pub const DRAWABLE_BUCKET_MASKS: usize = 0x80;
+    // grmShaderGroup
+    pub const SG_SHADERS: usize = 0x10;
+    pub const SG_COUNT: usize = 0x18;
+    // grmShader / grcEffect
+    pub const SHADER_TEMPLATE: usize = 0x00;
+    pub const SHADER_DATA: usize = 0x10;
+    pub const EFFECT_LOCAL_COUNT: usize = 0x04;
+    pub const EFFECT_LOCALS: usize = 0x50;
+    // grmLod
+    pub const LOD_MODELS: usize = 0x00;
+    pub const LOD_COUNT: usize = 0x08;
+    // grmModel
+    pub const MODEL_GEOMS: usize = 0x08;
+    pub const MODEL_GEOM_COUNT: usize = 0x10;
+    pub const MODEL_MATRIX_COUNT: usize = 0x14;
+    pub const MODEL_SHADER_IDX: usize = 0x20;
+    pub const MODEL_MASK: usize = 0x34;
+    pub const MODEL_FLAGS: usize = 0x35;
+    // grmGeometry
+    pub const GEOM_VB: usize = 0x08;
+    pub const GEOM_IB: usize = 0x10;
+    pub const GEOM_VDECL: usize = 0x20;
+    pub const GEOM_PRESKIN: usize = 0x38;
+    pub const GEOM_MESHLET: usize = 0x40;
+    // grcVertexBuffer (`sgaBuffer` subclass)
+    pub const VB_VERT_COUNT: usize = 0x08;
+    pub const VB_STRIDE: usize = 0x0C;
+    pub const VB_GPU_ADDR: usize = 0x18;
+    pub const VB_D3D_RES: usize = 0x20;
+    pub const VB_VIEW: usize = 0x28;
+    pub const VB_GPU_VA: usize = 0x38;
+    pub const VB_CHANNEL_LAYOUT: usize = 0x40;
+    // VertexChannelLayout (`*(grcVertexBuffer + 0x40)`)
+    pub const VCL_OFFSETS: usize = 0x00;
+    pub const VCL_STRIDES: usize = 0xD0;
+    pub const VCL_PRESENT: usize = 0x104;
+    pub const VCL_VERT_COUNT: usize = 0x138;
+    // grcIndexBuffer
+    pub const IB_INDEX_COUNT: usize = 0x08;
+    pub const IB_STRIDE: usize = 0x0C;
+    pub const IB_GPU_ADDR: usize = 0x38;
+    // grcVertexDeclaration
+    pub const VDECL_ATTR_MASK: usize = 0x08;
+    pub const VDECL_FORMATS: usize = 0x18;
+    pub const VDECL_ELEM_OFFSETS: usize = 0x118;
+    // MeshletData (`*(grmGeometry + 0x40)`)
+    pub const MD_BUFFER: usize = 0x00;
+    pub const MD_HEADER: usize = 0x08;
+    // sgaBuffer (`*(MeshletData + 0x00)`)
+    pub const SGA_BUF_ELEM_COUNT: usize = 0x08;
+    pub const SGA_BUF_STRIDE: usize = 0x0C;
+    pub const SGA_BUF_FLAGS: usize = 0x0E;
+    pub const SGA_BUF_TYPE_FMT: usize = 0x10;
+    pub const SGA_BUF_CPU_PTR: usize = 0x18;
+    pub const SGA_BUF_D3D_RES: usize = 0x20;
+    pub const SGA_BUF_VIEW: usize = 0x28;
+    pub const SGA_BUF_GPU_ADDR: usize = 0x38;
+    pub const SGA_VIEW_SRV_DESC: usize = 0x18;
+    // Standard sampler JOAAT hashes
+    pub const HASH_DIFFUSE_TEX: u32 = 0xC8E8_C282;
+    pub const HASH_BUMP_TEX: u32 = 0xD7C3_8241;
+    pub const HASH_SPEC_TEX: u32 = 0xC1C0_1CC4;
+    // GTA VI 32-bit lowercase JOAAT humanoid body bone IDs
+    pub const BONE_ROOT: u32 = 0x6686_685C;
+    pub const BONE_PELVIS: u32 = 0x8133_DE19;
+    pub const BONE_SPINE0: u32 = 0x41E5_D6A1;
+    pub const BONE_SPINE1: u32 = 0xE072_93B0;
+    pub const BONE_SPINE2: u32 = 0xF242_374F;
+    pub const BONE_SPINE3: u32 = 0x2B3F_A955;
+    pub const BONE_SPINE4: u32 = 0xFA0C_C6E4;
+    pub const BONE_SPINE5: u32 = 0xA54D_1D66;
+    pub const BONE_NECK0: u32 = 0x216B_0232;
+    pub const BONE_NECK1: u32 = 0x5F05_7D66;
+    pub const BONE_NECK2: u32 = 0x4F97_DE8B;
+    pub const BONE_NECK3: u32 = 0x7A87_3469;
+    pub const BONE_HEAD: u32 = 0x34C5_3E77;
+    pub const BONE_L_CLAVICLE: u32 = 0xFB61_FBB5;
+    pub const BONE_L_UPPER_ARM: u32 = 0x3363_E579;
+    pub const BONE_L_FOREARM: u32 = 0x052E_A8FA;
+    pub const BONE_L_HAND: u32 = 0xA49B_BD43;
+    pub const BONE_R_CLAVICLE: u32 = 0xB130_45DC;
+    pub const BONE_R_UPPER_ARM: u32 = 0x0295_D8F8;
+    pub const BONE_R_FOREARM: u32 = 0xB409_B89D;
+    pub const BONE_R_HAND: u32 = 0xB35A_BA83;
+    pub const BONE_L_THIGH: u32 = 0x3314_F242;
+    pub const BONE_L_CALF: u32 = 0xAF6F_89C0;
+    pub const BONE_L_FOOT: u32 = 0x3EC3_BB37;
+    pub const BONE_L_TOE0: u32 = 0x7E92_B994;
+    pub const BONE_R_THIGH: u32 = 0x364E_7F26;
+    pub const BONE_R_CALF: u32 = 0xD1BD_2D01;
+    pub const BONE_R_FOOT: u32 = 0xAFCE_3373;
+    pub const BONE_R_TOE0: u32 = 0xC5AE_0503;
+}
 /// Shader params: the vehicle's own dirt level (f32 0..1, what [`SET_VEHICLE_DIRT_LEVEL`] writes).
 pub const SHADER_DIRT: usize = 0x678;
 site!(
@@ -1194,10 +1435,23 @@ site!(
     /// calls with its integer; rescales the health layers so the base max is `base`.
     PED_SET_BASE_MAX_HEALTH, 0x01A4_48F0, [0x56 0x48 0x83 0xec 0x60 0xc5 0xf8 0x29 0x74 0x24 0x50 0x48 0x89 0xce 0x8b 0x89 0x9c 0x00 0x00 0x00 0xc5 0xf8 0x28 0xf1]);
 site!(
-    /// `RagdollComp* (u32 entityId)`: the ped's ragdoll component (null if it has none);
-    /// +[`RAGDOLL_BLOCK_FLAGS`] bit [`RAGDOLL_BLOCKED`] is set while the ped can't ragdoll.
+    /// `RagdollComp* (u32 entityId)`: the ped's ragdoll component (null if it has none).
+    /// Low 2 bits of +[`RAGDOLL_MODE`] are 0 while ragdoll is disabled at all activation gates;
+    /// +[`RAGDOLL_BLOCK_FLAGS`] and +[`RAGDOLL_BLOCK_FLAGS_HARD`] are 64-bit cause-specific
+    /// blocking bitsets (stored as two `u32` words each, bits 0..=32).
     RAGDOLL_COMPONENT, 0x0531_DDB0, [0x48 0x83 0xec 0x28 0xe8 0x87 0x1c 0xa8 0xff 0x48 0x85 0xc0 0x74 0x56 0x0f 0xb6 0x0d 0xeb 0x5c 0x86 0x05 0x01 0xc9 0x48]);
+site!(
+    /// `u32 (u32 entityId)`: the ped's default ragdoll mode (1 or 2) for the low 2 bits of
+    /// `RagdollComp + RAGDOLL_MODE`.
+    RAGDOLL_DEFAULT_MODE, 0x00A1_78A0, [0x48 0x83 0xec 0x28 0xe8 0xa7 0x18 0x44 0x04 0x8a 0x40 0x2b 0xa8 0x02 0x0f 0x94 0xc1 0x08 0xc1 0xb8 0x02 0x00 0x00 0x00]);
 pub const RAGDOLL_BLOCK_FLAGS: usize = 0x5AC;
+pub const RAGDOLL_BLOCK_FLAGS_HI: usize = 0x5B0;
+pub const RAGDOLL_BLOCK_FLAGS_HARD: usize = 0x5B4;
+pub const RAGDOLL_BLOCK_FLAGS_HARD_HI: usize = 0x5B8;
+pub const RAGDOLL_BLOCK_ALL_LO: u32 = 0xFFFF_FFFF;
+pub const RAGDOLL_BLOCK_ALL_HI: u32 = 1;
+pub const RAGDOLL_MODE: usize = 0x648;
+pub const RAGDOLL_MODE_MASK: u32 = 3;
 pub const RAGDOLL_BLOCKED: u32 = 1 << 1;
 /// In the shader parameters ([`ENTITY_SHADER_PARAMS`]) of a vehicle: the `f32` r, g, b (0..1) that
 /// [`SET_VEHICLE_TINT_RGB`] writes.
@@ -1467,6 +1721,8 @@ site!(
 pub const WEAPON_MGR_EQUIP_SLOTS: usize = 0x1410;
 pub const WEAPON_MGR_ENABLED: usize = 0x1454;
 pub const WEAPON_MGR_ENABLED_BIT: u8 = 0x20;
+/// `u32` game clock (ms) written by `PedWeaponMgr_OnWeaponFired` (`0x141FDB910`) on every shot.
+pub const WEAPON_MGR_LAST_FIRED_MS: usize = 0x1848;
 /// Byte whose bit 0x10 picks the equip request's mode (1 if set, else 2).
 pub const WEAPON_MGR_EQUIP_MODE: usize = 0x49;
 
@@ -1954,6 +2210,19 @@ site!(
     /// the outfit's items in (the script command wraps it in a script callback, which needs a
     /// script; the game's own apply path passes all-zero functors). Owner 6 is the scripts'.
     OUTFIT_REQUEST, 0x0279_93D0, [0x41 0x56 0x56 0x57 0x53 0x48 0x81 0xec 0x98 0x00 0x00 0x00 0x89 0xce 0x48 0x8d 0x0d 0xd3 0xc6 0x0f 0x05 0x4d 0x89 0xce]);
+site!(
+    /// `u8* Ped_BuildDefaultOutfitRef(u8 out12[12], u64 modelHash, usize optOverride)`: builds the
+    /// 12-byte outfit asset ref for a ped model's default outfit.
+    PED_DEFAULT_OUTFIT_REF, 0x027A_A9E0, [0x56 0x57 0x48 0x83 0xec 0x28 0x48 0x89 0xd0 0x4c 0x89 0xc7 0x48 0x89 0xce 0x48 0x8d 0x54 0x24 0x24 0x45 0x31 0xc0 0x48]);
+site!(
+    /// `u8* Ped_BuildAssetOutfitRef(u8 out12[12], u64 modelHash, u32 assetHash)`: builds the
+    /// 12-byte outfit asset ref for one of a ped model's dictionary assets.
+    PED_ASSET_OUTFIT_REF, 0x0279_46F0, [0x56 0x48 0x83 0xec 0x20 0x48 0x89 0xce 0x48 0xb8 0x00 0x00 0x00 0x00 0x00 0x00 0x03 0xff 0x44 0x89 0x01 0x48 0x89 0x41]);
+site!(
+    /// `u8* OutfitRef_Stream(u8 outReq12[12], const u8 ref12[12], u8 owner, const u8 z16[16],
+    /// const u8 z32a[32], const u8 z32b[32])`: streams a 12-byte outfit asset ref and writes its
+    /// 12-byte request id (poll with `OUTFIT_REQUEST_IS_LOADED`, apply with `PED_APPLY_OUTFIT_REQUEST`).
+    OUTFIT_REF_STREAM, 0x007A_0E80, [0x56 0x57 0x48 0x83 0xec 0x78 0x4c 0x89 0xc8 0x4c 0x8b 0x8c 0x24 0xb8 0x00 0x00 0x00 0x48 0x89 0xcf 0x48 0x8b 0x8c 0x24]);
 /// The outfit pool's lock (recursive, see [`LOCK_ENTER`]).
 pub const OUTFIT_LOCK: u32 = 0x0789_5AB8;
 /// An outfit pool entry.
@@ -1964,6 +2233,132 @@ pub mod outfit {
     pub const MAX_ITEMS: u32 = 255;
     /// Owner kind passed to [`super::OUTFIT_REQUEST`]: the scripts'.
     pub const OWNER_SCRIPT: i32 = 6;
+}
+
+// --- Ped outfit presets, outfit containers and the streaming objects behind their drawables --------
+//
+// How a ped model reaches its outfit drawables (all read-only):
+//   archetype + [`ped_outfit::ARCH_TYPE_KEY`] (u32) keys the preset map at [`OUTFIT_PRESET_MAP`]: the
+//   model's outfit presets (what `Ped_BuildAssetOutfitRef` names by hash). Each streamed preset
+//   becomes an outfit container in the map at [`OUTFIT_CONTAINER_MAP`], keyed by
+//   `(preset.asset, archetype type key)`. A container lists one record per outfit component; a
+//   record's dependency list names one streaming object per detail level. The render data builder
+//   (`0x027B_B3B0`) copies those object ids into the ped's per-component records
+//   ([`native_mesh::RD_COMP_RECORDS`]); `0x0046_9440` then writes each entry's LOW/MID/HD drawable
+//   from record +0x2C/+0x28/+0x30 through [`DWD_STORE`] (ids are its slots).
+
+site!(
+    /// In `PedModel_FindOutfitPresets(u64 modelHash)`: `mov rdi, [rip+X]`, X = [`OUTFIT_PRESET_MAP`].
+    OUTFIT_PRESET_MAP_READ, 0x00FB_4C77, [0x48 0x8b 0x3d 0xc2 0x49 0x8f 0x06]);
+/// Pointer to the outfit preset map ([`ped_outfit`]): `{u32 capacity (power of two), u32, Entry*}`.
+pub const OUTFIT_PRESET_MAP: u32 = 0x078A_9640;
+site!(
+    /// `OutfitContainer* OutfitContainer_Find(const u8 ref12[12])` (takes [`OUTFIT_CONTAINER_LOCK`]);
+    /// its `mov edx, [rip+X]` reads [`OUTFIT_CONTAINER_MAP`].
+    OUTFIT_CONTAINER_FIND, 0x0277_8940, [0x56 0x57 0x53 0x48 0x83 0xec 0x30 0x48 0x8d 0x74 0x24 0x28 0x48 0x89 0xca 0x48 0x89 0xf1 0xe8 0x19 0xe8 0x3c 0xfe 0x8b]);
+site!(
+    /// In [`OUTFIT_CONTAINER_FIND`]: `lea rcx, [rip+X]` (X = [`OUTFIT_CONTAINER_LOCK`]), then
+    /// `call Lock_Enter; mov edx, [rip+Y]` (Y = [`OUTFIT_CONTAINER_MAP`]).
+    OUTFIT_CONTAINER_LOCK_READ, 0x0277_8961, [0x48 0x8d 0x0d 0x30 0xd1 0x11 0x05]);
+site!(
+    /// The `mov edx, [rip+X]` of [`OUTFIT_CONTAINER_FIND`], X = [`OUTFIT_CONTAINER_MAP`].
+    OUTFIT_CONTAINER_MAP_READ, 0x0277_896D, [0x8b 0x15 0xad 0xd0 0x11 0x05]);
+/// The loaded outfit containers: a flat hash map `{u32 group count, u32, Group*}` (see [`ped_outfit`]).
+pub const OUTFIT_CONTAINER_MAP: u32 = 0x0789_5A20;
+/// Its recursive lock ([`LOCK_ENTER`] / [`LOCK_LEAVE`]).
+pub const OUTFIT_CONTAINER_LOCK: u32 = 0x0789_5A98;
+site!(
+    /// In `PedRenderData_BindLodDrawables` (`0x0046_9440`, the writer of the component entries'
+    /// LOW/MID/HD drawables): `lea rdi, [rip+X]`, X = [`DWD_STORE`].
+    DWD_STORE_READ, 0x0046_94DC, [0x48 0x8d 0x3d 0x1d 0x52 0x4c 0x0a]);
+/// The drawable dictionary store ("DwdStore"). Outfit drawable ids are its slots: the entry writer
+/// does `drawable = **(*GetEntryRaw(&DwdStore, id) + 0x30)` (the dictionary's first drawable).
+pub const DWD_STORE: u32 = 0x0A92_E700;
+
+/// Ped outfit presets, outfit containers and the drawable dictionary store.
+pub mod ped_outfit {
+    /// Archetype: `u32` ped type key (keys the preset map and the containers).
+    pub const ARCH_TYPE_KEY: usize = 0x21C;
+    /// Archetype: `u16` index of the preset the game last picked at random.
+    pub const ARCH_LAST_RANDOM_PRESET: usize = 0x178;
+    // Preset map (`*OUTFIT_PRESET_MAP`): open addressing, linear probing from `key & (cap - 1)`;
+    // key 0 marks an empty entry.
+    pub const PMAP_CAPACITY: usize = 0x00;
+    pub const PMAP_ENTRIES: usize = 0x08;
+    pub const PMAP_ENTRY_SIZE: usize = 24;
+    pub const PMAP_E_KEY: usize = 0x00;
+    pub const PMAP_E_COUNT: usize = 0x0C;
+    pub const PMAP_E_PRESETS: usize = 0x10;
+    // Preset (32 bytes).
+    pub const PRESET_SIZE: usize = 32;
+    /// `u32` name hash (what `Ped_BuildAssetOutfitRef` takes).
+    pub const PRESET_HASH: usize = 0x00;
+    /// `u32` asset id (first key of the preset's container).
+    pub const PRESET_ASSET: usize = 0x04;
+    /// `u8`: nonzero if the game may pick it at random.
+    pub const PRESET_RANDOM: usize = 0x18;
+    // Container map (`OUTFIT_CONTAINER_MAP`): groups of 16 control bytes (`< 0x80` = used, `0x80` =
+    // empty) and 16 entries `{u32 key1 (preset asset), u32 key2 (archetype type key), Container*}`.
+    pub const CMAP_GROUP_COUNT: usize = 0x00;
+    pub const CMAP_GROUPS: usize = 0x08;
+    pub const CMAP_GROUP_SIZE: usize = 272;
+    pub const CMAP_GROUP_SLOTS: usize = 16;
+    pub const CMAP_SLOT_SIZE: usize = 16;
+    // Outfit container.
+    /// `u32` item count, `Item**` items.
+    pub const CONT_ITEM_COUNT: usize = 140;
+    pub const CONT_ITEMS: usize = 144;
+    /// `u32` component record count, `Record (*)[3]*`: record `i` is at
+    /// `*(groups + 8 * (i / 3)) + RECORD_SIZE * (i % 3)`.
+    pub const CONT_RECORD_COUNT: usize = 152;
+    pub const CONT_RECORD_GROUPS: usize = 160;
+    /// `u8` per item: detail levels streamed in so far (0 none .. 3 all).
+    pub const CONT_ITEM_LOD_STATE: usize = 568;
+    pub const RECORD_SIZE: usize = 40;
+    pub const RECORDS_PER_GROUP: usize = 3;
+    /// Record: item definition (`u32` item hash at [`ITEM_DEF_HASH`]); a record counts as a
+    /// component only when these four pointers are set and the dependency list is not empty.
+    pub const REC_ITEM_DEF: usize = 0x00;
+    pub const REC_ITEM_REF: usize = 0x08;
+    pub const REC_ASSET: usize = 0x18;
+    pub const REC_DEPS: usize = 0x20;
+    pub const ITEM_DEF_HASH: usize = 80;
+    /// Dependency list: entries `{u32 streaming object, u16 kind, u8 detail}`, `u32` count.
+    pub const DEPS_ENTRIES: usize = 0x00;
+    pub const DEPS_COUNT: usize = 0x08;
+    pub const DEP_SIZE: usize = 8;
+    pub const DEP_OBJECT: usize = 0;
+    pub const DEP_KIND: usize = 4;
+    pub const DEP_DETAIL: usize = 6;
+    /// Dependency kinds of the component's drawables: the default set and the alternate set the
+    /// builder picks when the record asks for it.
+    pub const DEP_KIND_DRAWABLE: u16 = 0;
+    pub const DEP_KIND_DRAWABLE_ALT: u16 = 1;
+    /// Detail byte: 0 goes to the record's `+0x30` (entry `+0x30`, HD), 1 to `+0x28` (entry `+0x18`,
+    /// MID), 2 to `+0x2C` (entry `+0x00`, LOW).
+    pub const DETAIL_HD: u8 = 0;
+    pub const DETAIL_MID: u8 = 1;
+    pub const DETAIL_LOW: u8 = 2;
+    /// Outfit drawable ids are [`super::DWD_STORE`] slots (low 22 bits; all ones = none).
+    pub const SLOT_MASK: u32 = 0x3F_FFFF;
+    // Asset store (the DwdStore): first streaming object, slot array, slot size, slot count and the
+    // loaded bitmap (`GetEntryRaw` = `0x0003_B530`).
+    pub const STORE_BASE: usize = 0x08;
+    pub const STORE_SLOTS: usize = 0x38;
+    pub const STORE_SLOT_SIZE: usize = 0x40;
+    pub const STORE_SLOT_COUNT: usize = 0x44;
+    pub const STORE_LOADED_BITS: usize = 0x60;
+    /// Drawable dictionary: values array (the entry writer takes value 0) and `u16` count.
+    pub const DWD_VALUES: usize = 0x30;
+    pub const DWD_VALUE_COUNT: usize = 0x38;
+    // Ped render data per-component record (`*(rd + native_mesh::RD_COMP_RECORDS) + i * 0x110`).
+    pub const RDREC_SIZE: usize = 0x110;
+    /// `u32` item hash.
+    pub const RDREC_ITEM_HASH: usize = 0x10;
+    /// `u32` streaming objects of the detail levels (HD, MID, LOW).
+    pub const RDREC_OBJ_HD: usize = 0x30;
+    pub const RDREC_OBJ_MID: usize = 0x28;
+    pub const RDREC_OBJ_LOW: usize = 0x2C;
 }
 
 // =================================================================================================
@@ -2251,6 +2646,9 @@ command!(
 command!(
     /// `(Handle ped, i32* out, u32 weapon) -> bool`: the most ammo the ped can carry for the weapon's ammo type.
     GET_MAX_AMMO, 0x85DF36CC23E9EDD3, 0x04A842E0, [0x56 0x57 0x53 0x48 0x83 0xec 0x30 0x83 0x79 0x10 0x00 0x48 0x89 0xce 0x78 0x65], 0x04A84358, [0x48 0xb9 0xd3 0xed 0xe9 0x23 0xcc 0x36 0xdf 0x85]);
+command!(
+    /// `(Handle ped, Vec3 at, i32 duration_ms, u32 firing_pattern, bool force)`: makes a ped aim and fire its weapon at a world coordinate (`Native_SetPedShootsAtCoord`).
+    SET_PED_SHOOTS_AT_COORD, 0xF3B516B4BECDC0B1, 0x044C59B0, [0x56 0x57 0x53 0x48 0x83 0xec 0x50 0x83 0x79 0x10 0x00 0x48 0x89 0xce 0x78 0x74], 0x044C5A37, [0x48 0xb9 0xb1 0xc0 0xcd 0xbe 0xb4 0x16 0xb5 0xf3]);
 command!(
     /// `(Handle ped, bool, bool animated)`: the ped drops the weapon in its hands: it leaves the inventory and the hands go empty.
     DROP_PED_WEAPON, 0x1ACCEB7BC3D619F5, 0x04A8BBB0, [0x56 0x57 0x48 0x83 0xec 0x38 0x83 0x79 0x10 0x00 0x48 0x89 0xce 0x78 0x5e 0x48], 0x04A8BC20, [0x48 0xb9 0xf5 0x19 0xd6 0xc3 0x7b 0xeb 0xcc 0x1a]);
@@ -2672,8 +3070,11 @@ command!(
     /// `(Handle ped, f32 heading (out of range: random), u32 flags)`: wander (task type 12, script task id 251).
     TASK_WANDER, 0x503859E25F493741, 0x044CA840, [0x56 0x57 0x48 0x83 0xec 0x38 0x83 0x79 0x10 0x00 0x48 0x89 0xce 0x78 0x3b 0x48], 0x044CA88D, [0x48 0xb9 0x41 0x37 0x49 0x5f 0xe2 0x59 0x38 0x50]);
 command!(
-    /// `(Handle ped, i32 ms (-1 or > 0))`: stand still (task type 131, script task id 41).
-    TASK_STAND_STILL, 0x679453DC5EB4A040, 0x044C4C30, [0x56 0x57 0x48 0x83 0xec 0x38 0x83 0x79 0x10 0x00 0x48 0x89 0xce 0x78 0x35 0x48], 0x044C4C77, [0x48 0xb9 0x40 0xa0 0xb4 0x5e 0xdc 0x53 0x94 0x67]);
+    /// `(Handle ped, i32 ms (-1 or > 0))`: stand still (`CTaskDoNothing`, task type 33, script task id 180).
+    TASK_STAND_STILL, 0x126CE6A66E641EC1, 0x044C84E0, [0x56 0x57 0x48 0x83 0xec 0x38 0x83 0x79 0x10 0x00 0x48 0x89 0xce 0x78 0x35 0x48], 0x044C8527, [0x48 0xb9 0xc1 0x1e 0x64 0x6e 0xa6 0xe6 0x6c 0x12]);
+command!(
+    /// `(Handle ped, i32 ms (-1 or > 0))`: crouch (`CTaskCrouch`, task type 131, script task id 41; sets ped posture mode 1 while active and clears back to 0 when done).
+    TASK_CROUCH, 0x679453DC5EB4A040, 0x044C4C30, [0x56 0x57 0x48 0x83 0xec 0x38 0x83 0x79 0x10 0x00 0x48 0x89 0xce 0x78 0x35 0x48], 0x044C4C77, [0x48 0xb9 0x40 0xa0 0xb4 0x5e 0xdc 0x53 0x94 0x67]);
 command!(
     /// `(Handle ped, f32 heading, i32 ms)`: turn to a heading, the heading wrapped to -pi..pi (script task id 2).
     TASK_ACHIEVE_HEADING, 0x6780E0C26C46C5C8, 0x044C42E0, [0x56 0x57 0x48 0x83 0xec 0x38 0x83 0x79 0x10 0x00 0x48 0x89 0xce 0x78 0x3b 0x48], 0x044C432D, [0x48 0xb9 0xc8 0xc5 0x46 0x6c 0xc2 0xe0 0x80 0x67]);
@@ -2962,6 +3363,7 @@ pub const COMMANDS: &[Command] = &[
     TASK_FOLLOW_OFFSET,
     TASK_WANDER,
     TASK_STAND_STILL,
+    TASK_CROUCH,
     TASK_ACHIEVE_HEADING,
     TASK_TURN_TO_FACE_ENTITY,
     TASK_FLEE_ENTITY,
@@ -3038,6 +3440,7 @@ pub const SUPPORTED: Build = Build {
     size_of_image: SIZE_OF_IMAGE,
     preferred_base: PREFERRED_BASE,
     input_dispatch: INPUT_DISPATCH,
+    early_dispatch: EARLY_DISPATCH,
     sites: &[
         FIND_PLAYER_PED,
         PED_FROM_ID,
@@ -3075,6 +3478,7 @@ pub const SUPPORTED: Build = Build {
         VEH_PARAMS_CTOR,
         CREATE_VEHICLE_FROM_PARAMS,
         WORLD_REGISTER_NEW_ENTITY,
+        VEHICLE_POST_CREATE,
         WORLD_MANAGER_READ,
         WORLD_ADD,
         WORLD_DEFAULT_LOCATION_READ,
@@ -3086,6 +3490,11 @@ pub const SUPPORTED: Build = Build {
         GAME_FREE,
         PED_VEHICLE_COMPONENT,
         SET_PED_IN_VEHICLE,
+        VEHICLE_SEAT_COMPONENT,
+        PED_CAN_SEAT_IN_VEHICLE,
+        VEHICLE_COMP_0D,
+        PED_MOUNT_COMPONENT,
+        VEHICLE_MOUNT_HAS_SEAT,
         PED_COMPONENT_51,
         PED_COMPONENT_71,
         PED_SET_DAMAGE_MULTIPLIER,
@@ -3105,6 +3514,14 @@ pub const SUPPORTED: Build = Build {
         VEHICLE_PART_HEALTH,
         VEHICLE_PART_RESTORE,
         ENTITY_SHADER_PARAMS,
+        CPED_GET_SKELETON,
+        SKEL_CONVERT_BONE_ID_TO_IDX,
+        GRC_EFFECT_LOOKUP_VAR,
+        GRC_INSTANCE_GET_TEXTURE_VIEW,
+        GRM_SHADER_SET_TEXTURE_BY_SLOT,
+        GRM_SHADER_GROUP_SET_TEXTURE_BY_HASH,
+        STREAMING_TEX_REF_ADDREF,
+        STREAMING_TEX_REF_RELEASE,
         SHADER_SET_DIRT,
         CVEHICLE_SET_HEADING,
         ENTITY_SET_POSITION,
@@ -3249,6 +3666,7 @@ pub const SUPPORTED: Build = Build {
         LOCK_LEAVE,
         SCRIPT_THREADS_READ,
         EXCEPTION_TABLE,
+        RAGDOLL_DEFAULT_MODE,
         GET_GAME_TIMER.handler,
         GET_GAME_TIMER.id,
         GET_FRAME_TIME.handler,
@@ -3509,6 +3927,14 @@ pub const SUPPORTED: Build = Build {
         OUTFIT_LOOKUP,
         OUTFIT_LOCK_READ,
         OUTFIT_REQUEST,
+        PED_DEFAULT_OUTFIT_REF,
+        PED_ASSET_OUTFIT_REF,
+        OUTFIT_REF_STREAM,
+        OUTFIT_PRESET_MAP_READ,
+        OUTFIT_CONTAINER_FIND,
+        OUTFIT_CONTAINER_LOCK_READ,
+        OUTFIT_CONTAINER_MAP_READ,
+        DWD_STORE_READ,
         SOUNDSET_INIT,
         SOUNDSET_FIND,
         FRONTEND_SOUND_PLAY,
@@ -3616,6 +4042,8 @@ pub const SUPPORTED: Build = Build {
         TASK_WANDER.id,
         TASK_STAND_STILL.handler,
         TASK_STAND_STILL.id,
+        TASK_CROUCH.handler,
+        TASK_CROUCH.id,
         TASK_ACHIEVE_HEADING.handler,
         TASK_ACHIEVE_HEADING.id,
         TASK_TURN_TO_FACE_ENTITY.handler,

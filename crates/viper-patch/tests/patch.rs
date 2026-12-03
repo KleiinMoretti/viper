@@ -147,6 +147,7 @@ fn fake_build(hook: Hook) -> Build {
         size_of_image: 0x4000,
         preferred_base: GAME_BASE,
         input_dispatch: hook,
+        early_dispatch: Hook::placeholder("FAKE_EARLY"),
         sites: FAKE_SITES,
         vtable_slots: &[],
     }
@@ -182,6 +183,7 @@ fn fake_game() -> Vec<u8> {
     text[0x100..0x105].copy_from_slice(HOOK_BYTES);
     text[0x200] = 0xC3;
     text[0x300..0x306].copy_from_slice(SITE_BYTES);
+    text[0x380..0x385].copy_from_slice(EARLY_BYTES);
     let (mut rdata, idir_size) = import_blob(0x2000);
     rdata.resize(rdata.len().next_multiple_of(4), 0);
     let unwind = 0x2000 + rdata.len() as u32;
@@ -236,6 +238,20 @@ fn fake_game() -> Vec<u8> {
 // table), .reloc at 0x5000.
 const MOD_HOOK: u32 = 0x1010;
 const MOD_LINK: u32 = 0x2000;
+const MOD_EARLY: u32 = 0x1020;
+/// `call 0x1200` at 0x1380 in the fake game: the early site.
+const EARLY_BYTES: &[u8] = &[0xE8, 0x7B, 0xFE, 0xFF, 0xFF];
+
+fn early_site() -> Hook {
+    Hook {
+        site: Site {
+            name: "FAKE_EARLY",
+            rva: 0x1380,
+            bytes: EARLY_BYTES,
+        },
+        kind: HookKind::Branch,
+    }
+}
 const MOD_PTR: u32 = 0x2000 + lo::SIZE as u32;
 
 fn link_bytes() -> Vec<u8> {
@@ -247,17 +263,27 @@ fn link_bytes() -> Vec<u8> {
 }
 
 fn fake_mod(with_entry: bool) -> Vec<u8> {
+    fake_mod_with(with_entry, false)
+}
+
+/// `early`: also export `viper_early_init` (at 0x1020).
+fn fake_mod_with(with_entry: bool, early: bool) -> Vec<u8> {
     let mut text = vec![0xCCu8; 0x40];
     text[0x10] = 0xC3;
+    text[0x20] = 0xC3;
     let mut data = link_bytes();
     data.extend_from_slice(&(MOD_BASE + MOD_HOOK as u64).to_le_bytes());
 
     let mut rdata = Vec::new();
-    let names = [("VIPER_LINK", MOD_LINK), ("viper_input_hook", MOD_HOOK)];
+    let mut names = vec![("VIPER_LINK", MOD_LINK), ("viper_input_hook", MOD_HOOK)];
+    if early {
+        names.push(("viper_early_init", MOD_EARLY));
+    }
+    let names = names;
     let edir = 0x4000u32;
     rdata.resize(40, 0);
     let funcs = edir + rdata.len() as u32;
-    for (_, r) in names {
+    for &(_, r) in &names {
         rdata.extend_from_slice(&r.to_le_bytes());
     }
     let name_ptrs = edir + rdata.len() as u32;
@@ -636,6 +662,51 @@ fn chains_several_mods() {
             b >= m.rva && b < m.rva + m.size
         }));
     }
+}
+
+#[test]
+fn registers_mods_early_through_a_stub() {
+    use viper_patch::{patch_mods, ModInput};
+    let exe = fake_game();
+    let (a, b, c) = (fake_mod_with(false, true), fake_mod(false), fake_mod_with(false, true));
+    let inputs = [
+        ModInput { name: "a".into(), dll: &a, config: String::new() },
+        ModInput { name: "b".into(), dll: &b, config: String::new() },
+        ModInput { name: "c".into(), dll: &c, config: String::new() },
+    ];
+    let mut build = fake_build(prologue_hook());
+    build.early_dispatch = early_site();
+    let (out, r) = patch_mods(&exe, &inputs, &build).unwrap();
+    let pe = Pe::parse(&out).unwrap();
+    let e = r.early.expect("an early stub");
+    assert_eq!((e.site, e.resume, e.mods), (0x1380, 0x1200, 2));
+    assert!(e.stub > r.trampoline.unwrap().rva);
+
+    // The site calls the stub; the stub calls a's and c's `viper_early_init` (b has none), in
+    // order, then jumps to the original target.
+    let site = pe.bytes(&out, 0x1380, 5).unwrap();
+    assert_eq!(site[0], 0xE8);
+    assert_eq!(0x1385 + i32::from_le_bytes(site[1..5].try_into().unwrap()) as i64, e.stub as i64);
+    let code = pe.bytes(&out, e.stub, 34 + 2 * 5 + 34 + 5).unwrap();
+    let target = |at: usize| (e.stub as i64 + at as i64 + 5 + i32::from_le_bytes(code[at + 1..at + 5].try_into().unwrap()) as i64) as u32;
+    assert_eq!((code[34], target(34)), (0xE8, r.mods[0].rva + MOD_EARLY));
+    assert_eq!((code[39], target(39)), (0xE8, r.mods[2].rva + MOD_EARLY));
+    assert_eq!((code[78], target(78)), (0xE9, 0x1200));
+
+    // It has unwind data, and the table stays sorted (`verify` checks the order).
+    let (prva, psize) = pe.dir(&out, dir::EXCEPTION).unwrap();
+    let pd = pe.bytes(&out, prva, psize as usize).unwrap();
+    let k = (0..psize as usize / 12).find(|&k| u32_at(pd, 12 * k).unwrap() == e.stub).expect("stub in .pdata");
+    assert_eq!(u32_at(pd, 12 * k + 4).unwrap(), e.stub + code.len() as u32);
+    let u = pe.bytes(&out, u32_at(pd, 12 * k + 8).unwrap(), 4).unwrap();
+    assert_eq!(u, &[1, 10, 5, 0]);
+
+    // Without a mod that has the export, or without a site, nothing changes there.
+    let (out, r) = patch_mods(&exe, &inputs[1..2], &build).unwrap();
+    assert!(r.early.is_none());
+    assert_eq!(Pe::parse(&out).unwrap().bytes(&out, 0x1380, 5).unwrap(), EARLY_BYTES);
+    let (_, r) = patch_mods(&exe, &inputs, &fake_build(prologue_hook())).unwrap();
+    assert!(r.early.is_none());
 }
 
 #[test]
