@@ -2,12 +2,31 @@
 
 use alloc::vec::Vec;
 
+use viper_rt::command::{self as raw, Args};
 use viper_rt::engine::{self, Pool};
-use viper_rt::layout::game::archetype;
+use viper_rt::layout::game::{self as cmd, archetype};
 use viper_rt::math::Vec3;
 use viper_rt::sys;
 
 use crate::{Entity, EntityKind, Error, Game, Model, Object, Ped, Result};
+
+/// How long [`Game::spawn_ped`] waits for a ped's default outfit to stream in.
+const DEFAULT_OUTFIT_TIMEOUT_MS: u64 = 15_000;
+
+fn outfit_req_loaded(req: [u64; 2]) -> bool {
+    let mut a = Args::new();
+    a.u64(req[0]).u64(req[1]);
+    // SAFETY: (12-byte request id in two slots) -> bool.
+    unsafe { raw::call(&cmd::OUTFIT_REQUEST_IS_LOADED, &a, 1) }.bool()
+}
+
+fn apply_outfit_req(ped: &Ped<'_>, req: [u64; 2]) -> bool {
+    let Ok(h) = ped.handle() else { return false };
+    let mut a = Args::new();
+    a.handle(h).u64(req[0]).u64(req[1]).bool(false);
+    // SAFETY: (Handle ped, 12-byte request id in two slots, bool) -> bool.
+    unsafe { raw::call(&cmd::PED_APPLY_OUTFIT_REQUEST, &a, 1) }.bool()
+}
 
 /// The peds and objects this mod spawned that may still exist, `(address, slot)`: what
 /// [`Entity::delete`] removes without the game's checks for its own population.
@@ -50,9 +69,45 @@ impl Game<'_> {
         let ptr = engine::create_ped(info.id, at, heading);
         self.spawned(model);
         let ped = Ped::from_ptr(ptr).ok_or(Error::Refused("ped creation"))?;
-        mark_spawned(ptr, ped.slot);
+        let slot = ped.slot;
+        mark_spawned(ptr, slot);
         crate::log!("spawned ped {model} at ({:.1}, {:.1}, {:.1})", at.x, at.y, at.z);
+        self.dress_default_outfit(&ped, ptr, slot, model);
         Ok(ped)
+    }
+
+    /// Streams `model`'s default outfit and applies it to `ped` so the spawned ped is visible.
+    fn dress_default_outfit(&self, ped: &Ped<'_>, ptr: usize, slot: u32, model: Model) {
+        // SAFETY: inside the hook, in a verified game.
+        let Some(req) = (unsafe { engine::ped_stream_default_outfit(model.hash()) }) else {
+            crate::log!("default outfit: none for {model}");
+            return;
+        };
+        if outfit_req_loaded(req) && apply_outfit_req(ped, req) {
+            crate::log!("default outfit: applied to {model}");
+            return;
+        }
+        self.when(
+            DEFAULT_OUTFIT_TIMEOUT_MS,
+            move |_| Pool::Peds.slot_of(ptr) != Some(slot) || outfit_req_loaded(req),
+            move |_, ready| {
+                if !ready {
+                    crate::log!("default outfit: timed out streaming for {model}");
+                    return Ok(());
+                }
+                if Pool::Peds.slot_of(ptr) != Some(slot) {
+                    return Ok(());
+                }
+                if let Some(p) = Ped::from_ptr(ptr) {
+                    if apply_outfit_req(&p, req) {
+                        crate::log!("default outfit: applied to {model}");
+                    } else {
+                        crate::log!("default outfit: game refused apply for {model}");
+                    }
+                }
+                Ok(())
+            },
+        );
     }
 }
 

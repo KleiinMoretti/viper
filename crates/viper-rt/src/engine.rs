@@ -1887,6 +1887,170 @@ pub unsafe fn take_items(inventory: usize, hash: u32, count: u32) -> bool {
     txn != none
 }
 
+/// Balances reported by the title's local wallet getters (`0x00B7_C910`..`0x00B7_CA30`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalletBalances {
+    pub cash: i64,
+    pub bank: i64,
+    pub accounts: i64,
+    pub total: i64,
+}
+
+/// Safe cash cap (`2,000,000,000`) to stay clear of 32-bit HUD arithmetic overflow.
+pub const MAX_SAFE_CASH: i64 = 2_000_000_000;
+const PLAUSIBLE_BALANCE_MAX: i64 = 1_000_000_000_000;
+
+/// Why scanning/writing cash items in the wallet failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CashWriteError {
+    NotReady,
+    NoCashItem,
+    InvalidItem,
+}
+
+#[repr(C, align(16))]
+struct MoneyCallback {
+    payload: [*mut u8; 10],
+    invoke: usize,
+    copy: usize,
+    destroy: usize,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(MoneyCallback, invoke) == 0x50);
+    assert!(core::mem::offset_of!(MoneyCallback, destroy) == 0x60);
+};
+
+struct MoneyScan {
+    lookup: extern "C" fn(usize, u16, u32, u32) -> usize,
+    count: usize,
+    items: [usize; 8],
+}
+
+extern "C" fn collect_money_item(payload: *mut u8, element: usize, variant: u32) -> u32 {
+    if !plausible(payload as usize) || !plausible(element) {
+        return 1;
+    }
+    // SAFETY: `payload` is `&MoneyCallback::payload[0]`, which stores `*mut MoneyScan`.
+    unsafe {
+        let scan_ptr = *(payload as *const *mut MoneyScan);
+        if !plausible(scan_ptr as usize) {
+            return 1;
+        }
+        let scan = &mut *scan_ptr;
+        let list = rd::<usize>(element + inv::ELEMENT_LIST);
+        let count = rd::<u16>(element + inv::ELEMENT_COUNT);
+        if list == 0 || count == 0 {
+            return 1;
+        }
+        let item = (scan.lookup)(list, count, g::ITEM_CURRENCY_CASH, variant);
+        if item != 0 && scan.count < scan.items.len() {
+            scan.items[scan.count] = item;
+            scan.count += 1;
+        }
+    }
+    1
+}
+
+/// Reads the local player's wallet balances using the title's own null-checked getters.
+///
+/// # Safety
+/// Inside the hook, in a verified game.
+pub unsafe fn wallet_balances() -> WalletBalances {
+    let cash = game_fn!(g::WALLET_LOCAL_CASH, fn() -> i64)();
+    let stash = game_fn!(g::WALLET_LOCAL_STASH, fn() -> i64)();
+    let bank = game_fn!(g::WALLET_LOCAL_BANK, fn() -> i64)();
+    let total = game_fn!(g::WALLET_LOCAL_TOTAL, fn() -> i64)();
+    WalletBalances {
+        cash,
+        bank: stash,
+        accounts: bank.max(total.saturating_sub(cash).saturating_sub(stash)),
+        total,
+    }
+}
+
+/// Posts the title's HUD wallet-updated message (mirrors `0x00B7_C840`).
+///
+/// # Safety
+/// Inside the hook, in a verified game.
+pub unsafe fn wallet_hud_update(total: i64, cash: i64, stash: i64, bank: i64) {
+    game_fn!(g::WALLET_HUD_UPDATE, fn(i64, i64, i64, i64))(total, cash, stash, bank);
+}
+
+/// Collects the player's `CURRENCY_CASH` inventory item pointers (mirrors F5 `wallet.cpp`).
+///
+/// # Safety
+/// `inventory` must be a live player `Inventory*` from [`inventory()`].
+unsafe fn cash_items(inventory: usize) -> Result<Vec<usize>, CashWriteError> {
+    if !plausible(inventory) {
+        return Err(CashWriteError::NotReady);
+    }
+    let id = rd::<u32>(inventory + inv::READY_ID);
+    let storage = rd::<u64>(inventory + inv::READY_STORAGE);
+    if game_fn!(g::INVENTORY_READY, fn(u32, u64) -> u32)(id, storage) == 0 {
+        return Err(CashWriteError::NotReady);
+    }
+    let def = game_fn!(g::CURRENCY_DEFINITION, fn(u32) -> *mut u8)(g::CURRENCY_CASH_BUCKET);
+    if def.is_null() {
+        return Err(CashWriteError::NotReady);
+    }
+    let lookup = game_fn!(g::INVENTORY_ITEM_LOOKUP, fn(usize, u16, u32, u32) -> usize);
+    let mut scan = MoneyScan {
+        lookup,
+        count: 0,
+        items: [0; 8],
+    };
+    let mut cb = MoneyCallback {
+        payload: [core::ptr::null_mut(); 10],
+        invoke: collect_money_item as *const () as usize,
+        copy: game_addr(g::CALLBACK_COPY16.rva),
+        destroy: game_addr(g::CALLBACK_NOOP.rva),
+    };
+    cb.payload[0] = (&mut scan as *mut MoneyScan).cast::<u8>();
+    game_fn!(g::INVENTORY_FOR_EACH, fn(usize, *mut u8, *mut u8))(inventory, def, (&mut cb as *mut MoneyCallback).cast::<u8>());
+    if scan.count == 0 {
+        return Err(CashWriteError::NoCashItem);
+    }
+    let mut valid = Vec::with_capacity(scan.count);
+    for &item in &scan.items[..scan.count] {
+        if !plausible(item) {
+            return Err(CashWriteError::InvalidItem);
+        }
+        let item_def = rd::<usize>(item + inv::ITEM_DEF);
+        if !plausible(item_def) || rd::<u32>(item_def + inv::DEF_HASH) != g::ITEM_CURRENCY_CASH {
+            return Err(CashWriteError::InvalidItem);
+        }
+        let qty = rd::<i64>(item + inv::ITEM_QUANTITY);
+        if !(0..=PLAUSIBLE_BALANCE_MAX).contains(&qty) {
+            return Err(CashWriteError::InvalidItem);
+        }
+        valid.push(item);
+    }
+    Ok(valid)
+}
+
+/// Directly sets the player's `CURRENCY_CASH` item quantity and posts a wallet HUD update.
+///
+/// # Safety
+/// `inventory` must be a live player `Inventory*`.
+pub unsafe fn set_cash_direct(inventory: usize, target: i64) -> Result<(i64, i64), CashWriteError> {
+    let items = cash_items(inventory)?;
+    let before: i64 = items
+        .iter()
+        .fold(0i64, |acc, &item| acc.saturating_add(rd::<i64>(item + inv::ITEM_QUANTITY)));
+    let after = target.clamp(0, MAX_SAFE_CASH);
+    wr::<i64>(items[0] + inv::ITEM_QUANTITY, after);
+    for &extra in &items[1..] {
+        wr::<i64>(extra + inv::ITEM_QUANTITY, 0);
+    }
+    let cash = game_fn!(g::WALLET_LOCAL_CASH, fn() -> i64)();
+    let bank = game_fn!(g::WALLET_LOCAL_BANK, fn() -> i64)();
+    let stash = game_fn!(g::WALLET_LOCAL_STASH, fn() -> i64)();
+    let total = game_fn!(g::WALLET_LOCAL_TOTAL, fn() -> i64)();
+    wallet_hud_update(total, cash, stash, bank);
+    Ok((before, after))
+}
+
 /// The definition hashes of every item in an inventory (each once), read from its item map.
 ///
 /// # Safety
@@ -2189,6 +2353,38 @@ pub unsafe fn outfit_request(h: u32) -> bool {
     let f: extern "C" fn(u32, i32, *const u64, *const u64) -> bool =
         core::mem::transmute(game_addr(g::OUTFIT_REQUEST.rva));
     f(h, g::outfit::OWNER_SCRIPT, done.as_ptr(), failed.as_ptr())
+}
+
+/// Builds a ped model's default outfit ref and starts streaming it. Returns the 12-byte request id
+/// split into the two `u64` slots that `OUTFIT_REQUEST_IS_LOADED` and `PED_APPLY_OUTFIT_REQUEST`
+/// take, or `None` if the model has no default outfit or the game declined to stream it.
+///
+/// # Safety
+/// Inside the hook, in a verified game.
+pub unsafe fn ped_stream_default_outfit(model_hash: u64) -> Option<[u64; 2]> {
+    let build = game_fn!(g::PED_DEFAULT_OUTFIT_REF, fn(*mut [u8; 12], u64, usize) -> *mut u8);
+    let stream = game_fn!(
+        g::OUTFIT_REF_STREAM,
+        fn(*mut [u8; 12], *const [u8; 12], u8, *const [u64; 2], *const [u64; 4], *const [u64; 4])
+    );
+    let mut ref12 = [0u8; 12];
+    build(&mut ref12, model_hash, 0);
+    if ref12 == [0u8; 12] {
+        return None;
+    }
+    let mut req12 = [0u8; 12];
+    let z16 = [0u64; 2];
+    let z32a = [0u64; 4];
+    let z32b = [0u64; 4];
+    stream(&mut req12, &ref12, g::outfit::OWNER_SCRIPT as u8, &z16, &z32a, &z32b);
+    if req12 == [0u8; 12] {
+        return None;
+    }
+    let lo = u64::from_le_bytes([
+        req12[0], req12[1], req12[2], req12[3], req12[4], req12[5], req12[6], req12[7],
+    ]);
+    let hi = u32::from_le_bytes([req12[8], req12[9], req12[10], req12[11]]) as u64;
+    Some([lo, hi])
 }
 
 // --- Cutscenes (animated scenes) -----------------------------------------------------------------------

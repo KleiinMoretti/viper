@@ -1692,6 +1692,46 @@ pub const ITEM_ADD_REASON: u32 = 0xBC94_03C8;
 pub const ITEM_REMOVE_REASON: u32 = 0x3B8F_078A;
 /// "Body Armor", a consumable the player uses from the inventory (found in the item registry).
 pub const ITEM_BODY_ARMOR: u32 = 0xA4D3_299C;
+/// `joaat("CURRENCY_CASH")` inventory item definition hash.
+pub const ITEM_CURRENCY_CASH: u32 = 0x7C40_7083;
+/// Cash currency bucket (`0x96F2_DE61`) passed to [`CURRENCY_DEFINITION`].
+pub const CURRENCY_CASH_BUCKET: u32 = 0x96F2_DE61;
+
+site!(
+    /// `i64 Wallet_LocalBank()`: local player's account currencies balance.
+    WALLET_LOCAL_BANK, 0x00B7_C910, [0x48 0x83 0xec 0x28 0x48 0x8b 0x05 0x1d 0xa5 0xfd 0x09 0x48]);
+site!(
+    /// `i64 Wallet_LocalStash()`: local player's stash balance (shown as Bank on the HUD).
+    WALLET_LOCAL_STASH, 0x00B7_C990, [0x48 0x83 0xec 0x28 0x48 0x8b 0x05 0x9d 0xa4 0xfd 0x09 0x48]);
+site!(
+    /// `i64 Wallet_LocalCash()`: local player's carried cash balance.
+    WALLET_LOCAL_CASH, 0x00B7_C9E0, [0x48 0x83 0xec 0x28 0x48 0x8b 0x05 0x4d 0xa4 0xfd 0x09 0x48]);
+site!(
+    /// `i64 Wallet_LocalTotal()`: local player's combined wallet total.
+    WALLET_LOCAL_TOTAL, 0x00B7_CA30, [0x48 0x83 0xec 0x28 0x48 0x8b 0x05 0xfd 0xa3 0xfd 0x09 0x48]);
+site!(
+    /// `void Wallet_HudUpdate(i64 total, i64 cash, i64 stash, i64 bank)`: posts the HUD's
+    /// wallet-updated notification (lock-free pool + MPSC queue).
+    WALLET_HUD_UPDATE, 0x00B7_CA60, [0x48 0x83 0xec 0x48 0x48 0x8d 0x44 0x24 0x40 0x4c 0x8d 0x5c]);
+site!(
+    /// `u32 Inventory_IsReady(u32 id, u64 storage)`: whether `inv` (`inv + 0x0C`, `inv + 0x10`)
+    /// has a ready currency storage container.
+    INVENTORY_READY, 0x0012_9270, [0x48 0x89 0xd0 0x48 0x85 0xd2 0x74 0x0a 0x89 0xca 0x48 0x89]);
+site!(
+    /// `void* Currency_Definition(u32 currencyHash)`: looks up the currency definition record.
+    CURRENCY_DEFINITION, 0x0333_8D40, [0x56 0x48 0x8b 0x05 0x58 0xe8 0x87 0x07 0x48 0x85 0xc0 0x74]);
+site!(
+    /// `void Inventory_ForEachInCurrency(Inventory*, void* currencyDef, InplaceCallback*)`.
+    INVENTORY_FOR_EACH, 0x02EB_7360, [0x41 0x56 0x56 0x57 0x53 0x48 0x81 0xec 0xf8 0x00 0x00 0x00]);
+site!(
+    /// `usize Inventory_LookupItemInElement(usize list, u16 count, u32 typeHash, u32 variant)`.
+    INVENTORY_ITEM_LOOKUP, 0x02EB_6CA0, [0x56 0x57 0x66 0x85 0xd2 0x74 0x6d 0x0f 0xb7 0xd2 0xc1 0xe2]);
+site!(
+    /// Inplace callback copy function (copies 16-byte payload).
+    CALLBACK_COPY16, 0x008D_04C0, [0x48 0x85 0xc9 0x74 0x08 0xc5 0xf8 0x10 0x02 0xc5 0xf8 0x11]);
+site!(
+    /// Inplace callback destroy no-op (`ret`).
+    CALLBACK_NOOP, 0x0000_4380, [0xc3 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc 0xcc]);
 
 site!(
     /// `Item* Inventory_FindItemByDefHash(inv+QUERY, u32* hash, int* slot, int* mode)`.
@@ -1754,10 +1794,16 @@ pub mod inventory {
     pub const MAP_GROUP_COUNT: usize = 0x60;
     pub const MAP_GROUPS: usize = 0x68;
     pub const MAP_GROUP_SIZE: usize = 400;
-    /// Item: 16-byte key, definition pointer (`def + DEF_HASH` = u32 weapon joaat).
+    /// Item: i64 quantity, 16-byte key, definition pointer (`def + DEF_HASH` = u32 item joaat).
+    pub const ITEM_QUANTITY: usize = 0x18;
     pub const ITEM_KEY: usize = 0x20;
     pub const ITEM_DEF: usize = 0x38;
     pub const DEF_HASH: usize = 0x08;
+    /// Currency inventory storage readiness fields (`Inventory + ...`) and callback element offsets.
+    pub const READY_ID: usize = 0x0C;
+    pub const READY_STORAGE: usize = 0x10;
+    pub const ELEMENT_LIST: usize = 0x08;
+    pub const ELEMENT_COUNT: usize = 0x10;
     /// `WeaponGiveReq` (zeroed, then these fields).
     pub const GIVE_REQ_SIZE: usize = 0x88;
     pub const GIVE_WEAPON_HASH: usize = 0x64;
@@ -3610,6 +3656,17 @@ pub const SUPPORTED: Build = Build {
         INV_REMOVE_ITEMS,
         INV_ADD_ITEMS_CHECKED,
         INV_ITEM_COUNT,
+        WALLET_LOCAL_BANK,
+        WALLET_LOCAL_STASH,
+        WALLET_LOCAL_CASH,
+        WALLET_LOCAL_TOTAL,
+        WALLET_HUD_UPDATE,
+        INVENTORY_READY,
+        CURRENCY_DEFINITION,
+        INVENTORY_FOR_EACH,
+        INVENTORY_ITEM_LOOKUP,
+        CALLBACK_COPY16,
+        CALLBACK_NOOP,
         INV_FIND_ITEM_BY_DEF,
         EQUIP_INVENTORY_WEAPON,
         EQUIP_COMPONENT,

@@ -11,6 +11,8 @@ model_wait_ms = 5000
 menu = "F4"
 # Rebind any action: "F5", "Ctrl+Shift+K", "Numpad1", or "none".
 spawn_vehicle = "F5"
+# Optional quick-add cash hotkey (adds [mod] money_amount, default $10,000); Money is also in the F4 menu.
+# add_money = "F5"
 give_weapons = "F6"
 clear_wanted = "F7"
 never_wanted = "F8"

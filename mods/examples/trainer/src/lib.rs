@@ -1,13 +1,14 @@
 //! A trainer, as an example VIper mod.
 //!
 //! **F4** opens the trainer menu: *Spawn vehicle* (every vehicle the game has, by name, with a
-//! search field: type to filter, Enter to spawn) and *Player* (heal, invincible, infinite ammo,
-//! infinite stamina, fast run, bullet/fire/explosion proofs, no fall damage, no ragdoll, and
-//! *Character*: play as Jason, Lucia or Mandy, and back), *Vehicle* (repair, flip upright, boost,
-//! invincible vehicle, engine on/off, more power) and *Weapons* (every weapon you can carry, by name) and
-//! *World* (teleport to the map waypoint, time of day, freeze time, weather, slow motion, clear the
-//! area). Each action shows a short message on screen. Arrows or the numpad move, Enter
-//! selects, Backspace or Escape goes back.
+//! search field: type to filter, Enter to spawn), *Characters & Warp*, *Player* (heal, invincible,
+//! infinite ammo, infinite stamina, fast run, bullet/fire/explosion proofs, no fall damage, no
+//! ragdoll, and *Character*), *Money* (Wallet Cash/Bank/Total readout, add/remove presets,
+//! +$1k/+$100k stepping and custom typed amounts extracted from the F5 trainer), *Vehicle*
+//! (repair, flip upright, boost, invincible vehicle, engine on/off, more power), *Weapons*
+//! (every weapon you can carry, by name), and *World* (teleport to the map waypoint, time of day,
+//! freeze time, weather, slow motion, clear the area). Each action shows a short message on
+//! screen. Arrows or the numpad move, Enter selects, Backspace or Escape goes back.
 //!
 //! | Action            | Default   | What it does                                                         |
 //! |-------------------|-----------|----------------------------------------------------------------------|
@@ -41,10 +42,10 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+use viper::menu::{Event, Input, Menu, MenuHandler, Page, Row};
 use viper::{
     catalog, vehicle, CriminalStatus, DamageType, Entity, Error, Flow, Game, Key, Mod, Model,
-    RelationshipLevel, Result, TaskId, VehicleModel, Weapon, WeaponModel,
+    RelationshipLevel, Result, TaskId, VehicleModel, Weapon, WeaponModel, MAX_SAFE_CASH,
 };
 
 /// How far ahead of the player the vehicle appears.
@@ -85,12 +86,11 @@ fn register(m: &mut Mod) {
         None => Vec::new(),
     };
     let ammo = m.setting_u64("ammo").map_or(250, |a| a.min(9999) as u32);
+    let money_amount = m
+        .setting_u64("money_amount")
+        .map_or(MONEY_DEFAULT, |a| (a.min(MONEY_AMOUNT_MAX as u64) as i64).clamp(MONEY_STEP_SMALL, MONEY_AMOUNT_MAX));
 
     m.action("spawn_vehicle", Key::F5, move |g| {
-        let me = g.player()?;
-        if me.vehicle()?.is_some() {
-            return Err(Error::Refused("already in a vehicle"));
-        }
         let model = match &configured {
             Some(Choice::Hash(m)) => *m,
             Some(Choice::Name(name)) => match g.find_vehicle_models(name).first() {
@@ -102,7 +102,16 @@ fn register(m: &mut Mod) {
         spawn(g, model)
     });
 
-    m.menu(Key::F4, TrainerMenu::default());
+    m.unbound_action("add_money", move |g| {
+        let (before, after) = g.player()?.add_cash(money_amount)?;
+        say(
+            g,
+            &alloc::format!("Cash: {} -> {} (+{})", format_money(before), format_money(after), format_money(after - before)),
+        );
+        Ok(())
+    });
+
+    m.menu(Key::F4, TrainerMenu { money_amount, ..TrainerMenu::default() });
 
     let companion = m.setting("companion").and_then(parse_hash);
     m.action("spawn_companion", Key::F10, move |g| {
@@ -221,16 +230,16 @@ fn inspect(g: &Game<'_>) -> Result<()> {
     }
 }
 
-/// Spawns `model` ahead of the player and seats them in it. A model that isn't in memory yet makes
-/// `spawn_vehicle` request it and return `ModelStreaming`, which makes VIper run the action (or
-/// timer step) again until the model is in.
+/// Spawns `model` cleanly ahead of the player without calling `PED_INTO_VEHICLE` on the same tick
+/// before the vehicle's physics/world registration completes (which cleared player locomotion tasks
+/// and caused "the player can't be seated" / frozen WASD controls). Walk up and press F to drive.
 fn spawn(g: &Game<'_>, model: Model) -> Result<()> {
     let me = g.player()?;
-    if me.vehicle()?.is_some() {
-        return Err(Error::Refused("already in a vehicle"));
-    }
-    let car = g.spawn_vehicle(model, me.ahead(SPAWN_DISTANCE_M)?, me.heading()?)?;
-    me.enter(&car)
+    let in_vehicle = me.vehicle()?.is_some();
+    let dist = if in_vehicle { 7.0 } else { SPAWN_DISTANCE_M };
+    let _car = g.spawn_vehicle(model, me.ahead(dist)?, me.heading()?)?;
+    say(g, "Vehicle spawned ahead (press F to enter)");
+    Ok(())
 }
 
 // Menu pages, and the rows of the fixed pages.
@@ -241,8 +250,13 @@ const VEHICLE: u32 = 3;
 const WEAPONS: u32 = 4;
 const WORLD: u32 = 5;
 const WEATHER: u32 = 6;
-const MAIN_WEAPONS: usize = 3;
-const MAIN_WORLD: usize = 4;
+const MAIN_SPAWN: usize = 0;
+const MAIN_CHARACTERS: usize = 1;
+const MAIN_PLAYER: usize = 2;
+const MAIN_MONEY: usize = 3;
+const MAIN_VEHICLE: usize = 4;
+const MAIN_WEAPONS: usize = 5;
+const MAIN_WORLD: usize = 6;
 const WORLD_TELEPORT: usize = 0;
 /// World rows 1..=4: these times of day.
 const TIMES: [(&str, u32); 4] = [("Morning", 8), ("Noon", 12), ("Evening", 19), ("Night", 0)];
@@ -259,9 +273,6 @@ const SLOW: f32 = 0.3;
 const CLEAR_RADIUS: f32 = 60.0;
 /// Rounds given with a weapon from the menu.
 const MENU_AMMO: u32 = 250;
-const MAIN_SPAWN: usize = 0;
-const MAIN_PLAYER: usize = 1;
-const MAIN_VEHICLE: usize = 2;
 const VEHICLE_REPAIR: usize = 0;
 const VEHICLE_FLIP: usize = 1;
 const VEHICLE_BOOST: usize = 2;
@@ -288,12 +299,67 @@ const PLAYER_CRIMINAL: usize = 12;
 const CHARACTER: u32 = 7;
 const RELATIONSHIP: u32 = 8;
 const CRIMINAL: u32 = 9;
+const WARP_PEDS: u32 = 10;
+const CONTROL_PEDS: u32 = 11;
+const MONEY: u32 = 12;
+const MONEY_CUSTOM: u32 = 13;
+const MONEY_STEP_SMALL: i64 = 1_000;
+const MONEY_STEP_LARGE: i64 = 100_000;
+const MONEY_AMOUNT_MAX: i64 = 1_000_000_000;
+const MONEY_DEFAULT: i64 = 10_000;
+const MONEY_QUICK_AMOUNTS: [i64; 12] = [
+    1_000,
+    5_000,
+    10_000,
+    25_000,
+    50_000,
+    100_000,
+    250_000,
+    500_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+];
+const MONEY_ADD_PRESETS: [i64; 7] = [
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+];
+const MONEY_REMOVE_PRESETS: [i64; 4] = [1_000, 10_000, 100_000, 1_000_000];
+const MONEY_ROW_REFRESH: usize = 0;
+const MONEY_ROW_ADD_CHOSEN: usize = 1;
+const MONEY_ROW_CUSTOM: usize = 2;
+const MONEY_ROW_STEP_SMALL_UP: usize = 3;
+const MONEY_ROW_STEP_LARGE_UP: usize = 4;
+const MONEY_ROW_STEP_LARGE_DOWN: usize = 5;
+const MONEY_ROW_ADD_START: usize = 6;
+const MONEY_ROW_REMOVE_START: usize = MONEY_ROW_ADD_START + MONEY_ADD_PRESETS.len();
+const MONEY_ROW_RESET: usize = MONEY_ROW_REMOVE_START + MONEY_REMOVE_PRESETS.len();
+
+#[derive(Clone, Copy)]
+enum CustomMoneyOp {
+    SetChosen,
+    AddNow,
+    SetBalance,
+}
+/// Radius searched for other characters to warp to or take control of.
+const CHAR_SEARCH_RADIUS: f32 = 500.0;
+const CHAR_LIST_LIMIT: usize = 25;
 /// Characters for the Character page: the name shown and the ped model.
 const CHARACTERS: [(&str, Model); 3] = [
     ("Jason", Model::from_hash(0xFBF1_DAE4_1545_B75D)),
     ("Lucia", Model::from_hash(0x6B13_B6B4_3F95_9856)),
     ("Mandy", Model::from_hash(0x9546_0BFD_B390_7738)),
 ];
+
+fn character_label(model: Model) -> Option<&'static str> {
+    CHARACTERS.iter().find(|&&(_, m)| m == model).map(|&(name, _)| name)
+}
 /// The sprint multiplier of "Fast run".
 const FAST_RUN: f32 = 1.5;
 
@@ -320,12 +386,57 @@ struct TrainerMenu {
     fixed_criminal: Option<CriminalStatus>,
     /// Periodic re-apply task while `fixed_criminal` is set.
     criminal_task: Option<TaskId>,
+    /// Addresses of other characters listed on `WARP_PEDS` / `CONTROL_PEDS`.
+    listed_peds: Vec<usize>,
+    /// Original player ped address saved before `switch_player_to` (nearby takeover).
+    saved_player_ped: Option<usize>,
+    /// Chosen money increment (mirrors the F5 trainer's adjustable amount, default $10,000).
+    money_amount: i64,
+    /// Actions listed on the searchable `MONEY_CUSTOM` page.
+    custom_money_ops: Vec<(CustomMoneyOp, i64)>,
 }
 
 /// Logs `msg` and shows it on screen.
 fn say(g: &Game<'_>, msg: &str) {
     viper::log!("{msg}");
     let _ = g.notify(msg);
+}
+
+/// Formats a dollar amount with thousands separators (`$1,234,567` or `-$1,234`).
+fn format_money(value: i64) -> String {
+    let negative = value < 0;
+    let digits = alloc::format!("{}", value.unsigned_abs());
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 2);
+    if negative {
+        out.push('-');
+    }
+    out.push('$');
+    let len = digits.len();
+    for (i, ch) in digits.bytes().enumerate() {
+        if i != 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch as char);
+    }
+    out
+}
+
+/// Parses user-typed money digits (ignoring `,`, `$`, `_`, spaces) clamped to `1..=MAX_SAFE_CASH`.
+fn parse_money_input(raw: &str) -> Option<i64> {
+    let mut digits = String::new();
+    for b in raw.bytes() {
+        if b.is_ascii_digit() {
+            digits.push(b as char);
+        } else if matches!(b, b',' | b'_' | b' ' | b'$') {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    Some(digits.parse::<i64>().unwrap_or(MAX_SAFE_CASH).clamp(1, MAX_SAFE_CASH))
 }
 
 impl TrainerMenu {
@@ -374,6 +485,59 @@ impl TrainerMenu {
         ))
     }
 
+    fn character_page(&self) -> Page {
+        let mut rows: Vec<Row> = CHARACTERS
+            .iter()
+            .map(|&(name, _)| Row::action(alloc::format!("Play as {name}")).description("Swap into this character model."))
+            .collect();
+        rows.push(Row::action("Back to yourself").description("Return to your original character."));
+        rows.push(Row::submenu("Warp to other character").description("Teleport next to any nearby character (Jason, Lucia, NPCs)."));
+        rows.push(Row::submenu("Control nearby character").description("Take direct control of any nearby character."));
+        Page::new(CHARACTER, "Characters & Warp", rows)
+    }
+
+    fn nearby_characters_page(&mut self, g: &Game<'_>, page_id: u32, title: &str) -> Result<Page> {
+        let me = g.player()?;
+        let here = me.position()?;
+        let my_addr = me.entity().address();
+        let mut candidates: Vec<(bool, f32, usize, String, String)> = Vec::new();
+        for p in g.peds() {
+            let addr = p.entity().address();
+            if addr == my_addr {
+                continue;
+            }
+            let Ok(pos) = p.position() else { continue };
+            let dist = pos.distance(here);
+            let model = p.model().unwrap_or(Model::from_hash(0));
+            let known = character_label(model);
+            if known.is_none() && dist > CHAR_SEARCH_RADIUS {
+                continue;
+            }
+            let label = match known {
+                Some(name) => alloc::format!("{name} (story)"),
+                None => alloc::format!("Ped {model}"),
+            };
+            let detail = alloc::format!("{dist:.0} m");
+            candidates.push((known.is_some(), dist, addr, label, detail));
+        }
+        // Story characters (Jason/Lucia/Mandy) first, then closest NPCs.
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal))
+        });
+        candidates.truncate(CHAR_LIST_LIMIT);
+        self.listed_peds = candidates.iter().map(|c| c.2).collect();
+        let rows = if candidates.is_empty() {
+            alloc::vec![Row::action("No other characters loaded nearby")]
+        } else {
+            candidates
+                .into_iter()
+                .map(|(_, _, _, label, detail)| Row::action(label).detail(detail))
+                .collect()
+        };
+        Ok(Page::new(page_id, title, rows))
+    }
+
     fn relationship_rows(&self) -> Vec<Row> {
         let mut rows = alloc::vec![
             Row::action("Natural")
@@ -399,6 +563,120 @@ impl TrainerMenu {
             rows.push(
                 Row::action(status.label())
                     .detail(if self.fixed_criminal == Some(status) { "fixed" } else { "" }),
+            );
+        }
+        rows
+    }
+
+    fn chosen_money(&self) -> i64 {
+        if self.money_amount >= MONEY_STEP_SMALL {
+            self.money_amount.min(MONEY_AMOUNT_MAX)
+        } else {
+            MONEY_DEFAULT
+        }
+    }
+
+    fn money_rows(&self, g: &Game<'_>, cash_hint: Option<i64>) -> Vec<Row> {
+        let (wallet_detail, wallet_desc) = match g.player().and_then(|me| me.wallet()) {
+            Ok(w) => {
+                let cash_val = cash_hint.unwrap_or(w.cash);
+                let cash = format_money(cash_val);
+                let bank = format_money(w.bank);
+                let total = format_money(w.total + (cash_val - w.cash));
+                let desc = if w.accounts > 0 {
+                    alloc::format!(
+                        "Cash {cash}  |  Bank {bank}  |  Accounts {}  |  Total {total}  (Enter to refresh)",
+                        format_money(w.accounts)
+                    )
+                } else {
+                    alloc::format!("Cash {cash}  |  Bank {bank}  |  Total {total}  (Enter to refresh)")
+                };
+                (cash, desc)
+            }
+            Err(_) => (
+                String::from("--"),
+                String::from("Wallet unavailable right now (load into story mode; Enter to refresh)."),
+            ),
+        };
+        let chosen = format_money(self.chosen_money());
+        let mut rows = alloc::vec![
+            Row::action("Wallet balance").detail(wallet_detail).description(wallet_desc),
+            Row::action("Add chosen amount")
+                .detail(alloc::format!("+{chosen}"))
+                .description("Adds the chosen amount to carried cash. Warning: adding money over $20k can bug the game."),
+            Row::submenu("Choose / type amount")
+                .detail(chosen)
+                .description("Pick a preset or type any exact amount. Warning: adding money over $20k can bug the game."),
+            Row::action("Amount +$1,000").description("Increases the chosen amount by $1,000."),
+            Row::action("Amount +$100,000")
+                .description("Increases the chosen amount by $100,000. Warning: adding money over $20k can bug the game."),
+            Row::action("Amount -$100,000").description("Decreases the chosen amount by $100,000 (min $1,000)."),
+        ];
+        for &amt in &MONEY_ADD_PRESETS {
+            let fmt = format_money(amt);
+            let desc = if amt > 20_000 {
+                alloc::format!("Adds {fmt} to carried cash. Warning: adding money over $20k can bug the game.")
+            } else {
+                alloc::format!("Adds {fmt} to carried cash (keep carried cash under $20k; over $20k can bug the game).")
+            };
+            rows.push(Row::action(alloc::format!("Add {fmt}")).description(desc));
+        }
+        for &amt in &MONEY_REMOVE_PRESETS {
+            let fmt = format_money(amt);
+            rows.push(
+                Row::action(alloc::format!("Remove {fmt}"))
+                    .description(alloc::format!("Removes {fmt} from carried cash.")),
+            );
+        }
+        rows.push(Row::action("Reset cash to $0").description("Sets carried cash to $0."));
+        rows
+    }
+
+    fn refresh_money_page(&self, g: &Game<'_>, menu: &mut Menu, cash_hint: Option<i64>) {
+        let rows = self.money_rows(g, cash_hint);
+        if let Some(page) = menu.page_mut() {
+            page.set_rows(rows);
+        }
+    }
+
+    fn custom_money_rows(&mut self, query: &str) -> Vec<Row> {
+        let mut rows = Vec::new();
+        self.custom_money_ops.clear();
+        let trimmed = query.trim();
+        if let Some(val) = parse_money_input(trimmed) {
+            let fmt = format_money(val);
+            if val <= MONEY_AMOUNT_MAX {
+                self.custom_money_ops.push((CustomMoneyOp::SetChosen, val));
+                rows.push(
+                    Row::action(alloc::format!("Use {fmt} as chosen amount"))
+                        .description("Sets the quick-add amount in the Money menu."),
+                );
+            }
+            self.custom_money_ops.push((CustomMoneyOp::AddNow, val));
+            rows.push(
+                Row::action(alloc::format!("Add {fmt} right now")).description(alloc::format!(
+                    "Adds {fmt} to carried cash immediately. Warning: adding money over $20k can bug the game."
+                )),
+            );
+            self.custom_money_ops.push((CustomMoneyOp::SetBalance, val));
+            rows.push(
+                Row::action(alloc::format!("Set carried cash to {fmt}")).description(alloc::format!(
+                    "Sets carried cash balance to {fmt}. Warning: adding money over $20k can bug the game."
+                )),
+            );
+        }
+        for &preset in &MONEY_QUICK_AMOUNTS {
+            let fmt = format_money(preset);
+            if !trimmed.is_empty() && !fmt.contains(trimmed) && !alloc::format!("{preset}").contains(trimmed) {
+                continue;
+            }
+            self.custom_money_ops.push((CustomMoneyOp::SetChosen, preset));
+            rows.push(
+                Row::action(fmt.clone())
+                    .detail("chosen")
+                    .description(alloc::format!(
+                        "Set chosen amount to {fmt}. Warning: adding money over $20k can bug the game."
+                    )),
             );
         }
         rows
@@ -455,15 +733,32 @@ impl TrainerMenu {
     }
 }
 
+/// Adds `amt` cash, logs/notifies the delta, and returns the expected new cash balance.
+fn add_cash_and_say(g: &Game<'_>, amt: i64) -> Result<i64> {
+    let (before, after) = g.player()?.add_cash(amt)?;
+    say(
+        g,
+        &alloc::format!(
+            "Cash: {} -> {} (+{})",
+            format_money(before),
+            format_money(after),
+            format_money(after - before)
+        ),
+    );
+    Ok(after)
+}
+
 impl MenuHandler for TrainerMenu {
     fn open(&mut self, _g: &Game<'_>) -> Result<Page> {
         Ok(Page::new(
             MAIN,
             "VIper",
             alloc::vec![
-                Row::submenu("Spawn vehicle").description("Pick a vehicle to spawn next to you."),
+                Row::submenu("Spawn vehicle").description("Pick any car/vehicle to spawn next to you (search supported)."),
+                Row::submenu("Characters & Warp").description("Play as Jason/Lucia/Mandy, warp to or control other characters."),
                 Row::submenu("Player").description("Health, invincibility, ammo, stamina, speed, proofs, character."),
-                Row::submenu("Vehicle").description("Repair, flip, boost, invincibility."),
+                Row::submenu("Money").description("Wallet Cash/Bank/Total, add or remove cash. Warning: adding money over $20k can bug the game."),
+                Row::submenu("Vehicle").description("Repair, flip, boost, invincibility, more power."),
                 Row::submenu("Weapons").description("Pick a weapon to carry."),
                 Row::submenu("World").description("Waypoint teleport, time, weather, slow motion."),
             ],
@@ -480,7 +775,11 @@ impl MenuHandler for TrainerMenu {
                 let rows = self.list("");
                 menu.push(Page::new(SPAWN, "Spawn vehicle", rows).with_search());
             }
+            Event::Selected { page: MAIN, row: MAIN_CHARACTERS } => menu.push(self.character_page()),
             Event::Selected { page: MAIN, row: MAIN_PLAYER } => menu.push(self.player_page(g)?),
+            Event::Selected { page: MAIN, row: MAIN_MONEY } => {
+                menu.push(Page::new(MONEY, "Money", self.money_rows(g, None)));
+            }
             Event::Selected { page: MAIN, row: MAIN_VEHICLE } => menu.push(Self::vehicle_page(g)),
             Event::Selected { page: MAIN, row: MAIN_WEAPONS } => {
                 let me = g.player()?;
@@ -600,6 +899,83 @@ impl MenuHandler for TrainerMenu {
                 with_vehicle(g, |v| v.set_invincible(on))?;
                 say(g, &alloc::format!("Invincible vehicle: {}", on_off(on)));
             }
+            Event::Selected { page: MONEY, row } => match row {
+                MONEY_ROW_REFRESH => {
+                    self.refresh_money_page(g, menu, None);
+                    if let Ok(w) = g.player().and_then(|me| me.wallet()) {
+                        say(
+                            g,
+                            &alloc::format!("Wallet: Cash {} | Bank {}", format_money(w.cash), format_money(w.bank)),
+                        );
+                    }
+                }
+                MONEY_ROW_ADD_CHOSEN => {
+                    let after = add_cash_and_say(g, self.chosen_money())?;
+                    self.refresh_money_page(g, menu, Some(after));
+                }
+                MONEY_ROW_CUSTOM => {
+                    let rows = self.custom_money_rows("");
+                    menu.push(Page::new(MONEY_CUSTOM, "Amount", rows).with_search());
+                }
+                MONEY_ROW_STEP_SMALL_UP | MONEY_ROW_STEP_LARGE_UP | MONEY_ROW_STEP_LARGE_DOWN => {
+                    let delta = match row {
+                        MONEY_ROW_STEP_SMALL_UP => MONEY_STEP_SMALL,
+                        MONEY_ROW_STEP_LARGE_UP => MONEY_STEP_LARGE,
+                        _ => -MONEY_STEP_LARGE,
+                    };
+                    self.money_amount = (self.chosen_money() + delta).clamp(MONEY_STEP_SMALL, MONEY_AMOUNT_MAX);
+                    self.refresh_money_page(g, menu, None);
+                }
+                r if (MONEY_ROW_ADD_START..MONEY_ROW_REMOVE_START).contains(&r) => {
+                    let after = add_cash_and_say(g, MONEY_ADD_PRESETS[r - MONEY_ROW_ADD_START])?;
+                    self.refresh_money_page(g, menu, Some(after));
+                }
+                r if (MONEY_ROW_REMOVE_START..MONEY_ROW_RESET).contains(&r) => {
+                    let amt = MONEY_REMOVE_PRESETS[r - MONEY_ROW_REMOVE_START];
+                    let (before, after) = g.player()?.remove_cash(amt)?;
+                    say(
+                        g,
+                        &alloc::format!(
+                            "Cash: {} -> {} (-{})",
+                            format_money(before),
+                            format_money(after),
+                            format_money(before - after)
+                        ),
+                    );
+                    self.refresh_money_page(g, menu, Some(after));
+                }
+                MONEY_ROW_RESET => {
+                    let (before, after) = g.player()?.set_cash(0)?;
+                    say(g, &alloc::format!("Cash reset: {} -> {}", format_money(before), format_money(after)));
+                    self.refresh_money_page(g, menu, Some(after));
+                }
+                _ => {}
+            }
+            Event::Search { page: MONEY_CUSTOM, text } => {
+                let rows = self.custom_money_rows(&text);
+                if let Some(page) = menu.page_mut() {
+                    page.set_rows(rows);
+                }
+            }
+            Event::Selected { page: MONEY_CUSTOM, row } => {
+                if let Some(&(op, val)) = self.custom_money_ops.get(row) {
+                    let cash_hint = match op {
+                        CustomMoneyOp::SetChosen => {
+                            self.money_amount = val.clamp(MONEY_STEP_SMALL, MONEY_AMOUNT_MAX);
+                            say(g, &alloc::format!("Chosen amount: {}", format_money(self.money_amount)));
+                            None
+                        }
+                        CustomMoneyOp::AddNow => Some(add_cash_and_say(g, val)?),
+                        CustomMoneyOp::SetBalance => {
+                            let (before, after) = g.player()?.set_cash(val)?;
+                            say(g, &alloc::format!("Cash: {} -> {}", format_money(before), format_money(after)));
+                            Some(after)
+                        }
+                    };
+                    let _ = menu.input(Input::Back);
+                    self.refresh_money_page(g, menu, cash_hint);
+                }
+            }
             Event::Search { page: SPAWN, text } => {
                 let rows = self.list(&text);
                 if let Some(page) = menu.page_mut() {
@@ -608,14 +984,14 @@ impl MenuHandler for TrainerMenu {
             }
             Event::Selected { page: SPAWN, row } => {
                 if let Some(&model) = self.listed.get(row) {
+                    // Close the searchable spawn menu immediately so WASD is not captured by search.
+                    menu.close();
                     // A timer step: if the model has to stream in first, it runs again until it is.
                     g.after(0, move |g| spawn(g, model));
                 }
             }
             Event::Selected { page: PLAYER, row: PLAYER_CHARACTER } => {
-                let mut rows: Vec<Row> = CHARACTERS.iter().map(|&(name, _)| Row::action(name)).collect();
-                rows.push(Row::action("Yourself").description("Back to your own character."));
-                menu.push(Page::new(CHARACTER, "Character", rows));
+                menu.push(self.character_page());
             }
             Event::Selected { page: PLAYER, row: PLAYER_RELATIONSHIP } => {
                 menu.push(Page::new(RELATIONSHIP, "Relationship status", self.relationship_rows()));
@@ -681,20 +1057,81 @@ impl MenuHandler for TrainerMenu {
                     say(g, &alloc::format!("Criminal status: {} (fixed)", status.label()));
                 }
             }
-            Event::Selected { page: CHARACTER, row } => match CHARACTERS.get(row) {
-                Some(&(name, model)) => {
+            Event::Selected { page: CHARACTER, row } => match row {
+                r if r < CHARACTERS.len() => {
+                    let (name, model) = CHARACTERS[r];
+                    menu.close();
                     // The model may need to stream in first: retried until it is.
-                    g.after(0, move |g| {
-                        g.set_player_model(model)?;
-                        say(g, &alloc::format!("Playing as {name}"));
-                        Ok(())
+                    g.after(0, move |g| match g.set_player_model(model) {
+                        Ok(()) => {
+                            say(g, &alloc::format!("Playing as {name}"));
+                            Ok(())
+                        }
+                        Err(Error::ModelStreaming) => Err(Error::ModelStreaming),
+                        Err(e) => {
+                            say(g, &alloc::format!("Couldn't switch to {name}: {e}"));
+                            Ok(())
+                        }
                     });
                 }
-                None => {
-                    g.restore_player_model()?;
-                    say(g, "Back to yourself");
+                r if r == CHARACTERS.len() => {
+                    menu.close();
+                    if g.player_model_changed() {
+                        g.restore_player_model()?;
+                        self.saved_player_ped = None;
+                        say(g, "Back to yourself");
+                    } else if let Some(addr) = self.saved_player_ped.take() {
+                        let target = g.peds().into_iter().find(|p| p.entity().address() == addr);
+                        if let Some(orig) = target {
+                            g.switch_player_to(&orig)?;
+                            say(g, "Back to yourself");
+                        } else {
+                            say(g, "Original character is no longer loaded");
+                        }
+                    } else {
+                        say(g, "Already playing as yourself");
+                    }
                 }
+                r if r == CHARACTERS.len() + 1 => {
+                    menu.push(self.nearby_characters_page(g, WARP_PEDS, "Warp to character")?);
+                }
+                r if r == CHARACTERS.len() + 2 => {
+                    menu.push(self.nearby_characters_page(g, CONTROL_PEDS, "Control character")?);
+                }
+                _ => {}
             },
+            Event::Selected { page: WARP_PEDS, row } => {
+                if let Some(&addr) = self.listed_peds.get(row) {
+                    if let Some(ped) = g.peds().into_iter().find(|p| p.entity().address() == addr) {
+                        let pos = ped.position()? + viper::Vec3::new(1.5, 0.0, 0.5);
+                        g.player()?.teleport(pos)?;
+                        let label = character_label(ped.model().unwrap_or(Model::from_hash(0)))
+                            .unwrap_or("character");
+                        say(g, &alloc::format!("Warped to {label}"));
+                        menu.close();
+                    } else {
+                        say(g, "Character despawned");
+                    }
+                }
+            }
+            Event::Selected { page: CONTROL_PEDS, row } => {
+                if let Some(&addr) = self.listed_peds.get(row) {
+                    if let Some(ped) = g.peds().into_iter().find(|p| p.entity().address() == addr) {
+                        if self.saved_player_ped.is_none() && !g.player_model_changed() {
+                            if let Ok(me) = g.player() {
+                                self.saved_player_ped = Some(me.entity().address());
+                            }
+                        }
+                        g.switch_player_to(&ped)?;
+                        let label = character_label(ped.model().unwrap_or(Model::from_hash(0)))
+                            .unwrap_or("character");
+                        say(g, &alloc::format!("Now controlling {label}"));
+                        menu.close();
+                    } else {
+                        say(g, "Character despawned");
+                    }
+                }
+            }
             Event::Selected { page: PLAYER, row: PLAYER_HEAL } => {
                 g.player()?.heal()?;
                 say(g, "Healed");
